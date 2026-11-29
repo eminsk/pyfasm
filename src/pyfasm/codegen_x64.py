@@ -189,6 +189,8 @@ class X64CodeGen:
         self.gui_chip_count = 0
         self._class_written_attrs: Dict[str, Set[str]] = {}
         self._np_array_vars: Set[str] = set()
+        self._pygame_rect_vars: Set[str] = set()
+        self._pygame_global_rect_vars: Set[str] = set()
 
     def get_or_create_float(self, val: float) -> str:
         target_bits = struct.pack("<d", float(val))
@@ -2308,6 +2310,7 @@ include 'functions.inc'
         self.current_func = fn
         self.local_var_classes = {}
         self._np_array_vars = set()
+        self._pygame_rect_vars = set()
         if fn.class_name:
             self.local_var_classes["self"] = fn.class_name
             self.local_var_classes["this"] = fn.class_name
@@ -2564,6 +2567,23 @@ include 'functions.inc'
                 for _t in stmt.targets:
                     if isinstance(_t, ast.Name):
                         self._np_array_vars.add(_t.id)
+            # Track variables assigned pygame.Rect / Rect-returning methods
+            if "pygame" in self.features:
+                is_pg_rect = self._is_pygame_rect_expr(stmt.value)
+                is_module_scope = (
+                    self.current_func is None
+                    or getattr(self.current_func, "name", "") in ("__main__", "__module_init__")
+                )
+                for _t in stmt.targets:
+                    if isinstance(_t, ast.Name):
+                        if is_pg_rect:
+                            self._pygame_rect_vars.add(_t.id)
+                            if is_module_scope or _t.id in self.module.global_vars:
+                                self._pygame_global_rect_vars.add(_t.id)
+                        else:
+                            self._pygame_rect_vars.discard(_t.id)
+                            if is_module_scope:
+                                self._pygame_global_rect_vars.discard(_t.id)
             # Track lists initialized with float elements -> element loads infer float
             if isinstance(stmt.value, ast.List) and any(
                 isinstance(e, ast.Constant) and isinstance(e.value, float) for e in stmt.value.elts
@@ -3015,12 +3035,40 @@ include 'functions.inc'
                                     self.emit("mov rcx, [rsp + 32]")
                                     self.emit("mov rax, [rcx + 16]", "point y")
                                     self.emit("mov r10, rax", "py")
-                                    self.emit("mov rax, [r8 + 64]", "w")
-                                    self.emit("sar rax, 1", "w // 2")
-                                    self.emit("sub r9, rax", "x = px - w//2")
-                                    self.emit("mov rax, [r8 + 72]", "h")
-                                    self.emit("sar rax, 1", "h // 2")
-                                    self.emit("sub r10, rax", "y = py - h//2")
+                                    if target.attr == "topleft":
+                                        pass
+                                    elif target.attr == "topright":
+                                        self.emit("sub r9, [r8 + 64]", "x = px - w")
+                                    elif target.attr == "bottomleft":
+                                        self.emit("sub r10, [r8 + 72]", "y = py - h")
+                                    elif target.attr == "bottomright":
+                                        self.emit("sub r9, [r8 + 64]", "x = px - w")
+                                        self.emit("sub r10, [r8 + 72]", "y = py - h")
+                                    elif target.attr == "midtop":
+                                        self.emit("mov rax, [r8 + 64]", "w")
+                                        self.emit("sar rax, 1", "w // 2")
+                                        self.emit("sub r9, rax", "x = px - w//2")
+                                    elif target.attr == "midbottom":
+                                        self.emit("mov rax, [r8 + 64]", "w")
+                                        self.emit("sar rax, 1", "w // 2")
+                                        self.emit("sub r9, rax", "x = px - w//2")
+                                        self.emit("sub r10, [r8 + 72]", "y = py - h")
+                                    elif target.attr == "midleft":
+                                        self.emit("mov rax, [r8 + 72]", "h")
+                                        self.emit("sar rax, 1", "h // 2")
+                                        self.emit("sub r10, rax", "y = py - h//2")
+                                    elif target.attr == "midright":
+                                        self.emit("sub r9, [r8 + 64]", "x = px - w")
+                                        self.emit("mov rax, [r8 + 72]", "h")
+                                        self.emit("sar rax, 1", "h // 2")
+                                        self.emit("sub r10, rax", "y = py - h//2")
+                                    else:  # center
+                                        self.emit("mov rax, [r8 + 64]", "w")
+                                        self.emit("sar rax, 1", "w // 2")
+                                        self.emit("sub r9, rax", "x = px - w//2")
+                                        self.emit("mov rax, [r8 + 72]", "h")
+                                        self.emit("sar rax, 1", "h // 2")
+                                        self.emit("sub r10, rax", "y = py - h//2")
                                     self.emit("mov [r8 + 48], r9", "rect.x")
                                     self.emit("mov [r8 + 56], r10", "rect.y")
                                     self.emit(f"jmp {lbl_ok}")
@@ -4992,9 +5040,13 @@ include 'functions.inc'
                     return
                 if (
                     "pygame" in self.features
-                    and expr.attr in ("right", "bottom", "centerx", "centery", "center", "topleft", "topright", "bottomleft", "bottomright")
+                    and expr.attr in (
+                        "right", "bottom", "centerx", "centery", "center",
+                        "topleft", "topright", "bottomleft", "bottomright",
+                        "midtop", "midbottom", "midleft", "midright", "size",
+                    )
                     and self._looks_like_pygame_rect(expr.value)
-                    and self.resolve_instance_class(expr.value) is None
+                    and self.resolve_instance_class(expr.value) in (None, "Rect")
                 ):
                     self._generate_expr(expr.value)
                     self.emit("mov r8, rax", "pygame Rect pointer")
@@ -5002,7 +5054,10 @@ include 'functions.inc'
                     lbl_done_r = self.new_label("done_rect")
                     self.emit("test r8, r8")
                     self.emit(f"jz {lbl_null_r}")
-                    if expr.attr in ("center", "topleft", "topright", "bottomleft", "bottomright"):
+                    if expr.attr in (
+                        "center", "topleft", "topright", "bottomleft", "bottomright",
+                        "midtop", "midbottom", "midleft", "midright", "size",
+                    ):
                         self.emit("sub rsp, 48", "aligned frame + preserve rect ptr")
                         self.emit("mov [rsp + 32], r8")
                         self.emit("mov ecx, 32")
@@ -5036,12 +5091,47 @@ include 'functions.inc'
                             self.emit("mov r9, [r8 + 56]")
                             self.emit("add r9, [r8 + 72]")
                             self.emit("mov [rax + 16], r9")
-                        else:  # bottomright
+                        elif expr.attr == "bottomright":
                             self.emit("mov r9, [r8 + 48]")
                             self.emit("add r9, [r8 + 64]")
                             self.emit("mov [rax + 8], r9")
                             self.emit("mov r9, [r8 + 56]")
                             self.emit("add r9, [r8 + 72]")
+                            self.emit("mov [rax + 16], r9")
+                        elif expr.attr == "midtop":
+                            self.emit("mov r9, [r8 + 64]")
+                            self.emit("sar r9, 1")
+                            self.emit("add r9, [r8 + 48]")
+                            self.emit("mov [rax + 8], r9")
+                            self.emit("mov r9, [r8 + 56]")
+                            self.emit("mov [rax + 16], r9")
+                        elif expr.attr == "midbottom":
+                            self.emit("mov r9, [r8 + 64]")
+                            self.emit("sar r9, 1")
+                            self.emit("add r9, [r8 + 48]")
+                            self.emit("mov [rax + 8], r9")
+                            self.emit("mov r9, [r8 + 56]")
+                            self.emit("add r9, [r8 + 72]")
+                            self.emit("mov [rax + 16], r9")
+                        elif expr.attr == "midleft":
+                            self.emit("mov r9, [r8 + 48]")
+                            self.emit("mov [rax + 8], r9")
+                            self.emit("mov r9, [r8 + 72]")
+                            self.emit("sar r9, 1")
+                            self.emit("add r9, [r8 + 56]")
+                            self.emit("mov [rax + 16], r9")
+                        elif expr.attr == "midright":
+                            self.emit("mov r9, [r8 + 48]")
+                            self.emit("add r9, [r8 + 64]")
+                            self.emit("mov [rax + 8], r9")
+                            self.emit("mov r9, [r8 + 72]")
+                            self.emit("sar r9, 1")
+                            self.emit("add r9, [r8 + 56]")
+                            self.emit("mov [rax + 16], r9")
+                        else:  # size
+                            self.emit("mov r9, [r8 + 64]")
+                            self.emit("mov [rax + 8], r9")
+                            self.emit("mov r9, [r8 + 72]")
                             self.emit("mov [rax + 16], r9")
                     elif expr.attr == "right":
                         self.emit("mov rax, [r8 + 48]", "rect.x")
@@ -6660,11 +6750,57 @@ include 'functions.inc'
             self.emit("cvtsi2sd xmm0, rax", "int -> float64")
             self.emit("movq rax, xmm0")
 
+    def _is_pygame_rect_expr(self, value_node: Optional[ast.AST]) -> bool:
+        """True если выражение порождает или содержит pygame.Rect (PYFRECT!)."""
+        if value_node is None:
+            return False
+        if isinstance(value_node, ast.Name):
+            if value_node.id in getattr(self, "_pygame_rect_vars", ()):
+                return True
+            if value_node.id in getattr(self, "_pygame_global_rect_vars", ()) and not (
+                self.current_func and value_node.id in self.current_func.local_vars
+            ):
+                return True
+            if self.resolve_instance_class(value_node) == "Rect":
+                return True
+        if isinstance(value_node, ast.Call):
+            fn = value_node.func
+            if isinstance(fn, ast.Name) and fn.id in ("Rect", "pygame_Rect", "pg_Rect") and "Rect" not in self.module.classes:
+                return True
+            if isinstance(fn, ast.Attribute):
+                if fn.attr == "Rect" and "Rect" not in self.module.classes:
+                    return True
+                if fn.attr == "get_rect":
+                    return True
+                if fn.attr in ("move", "inflate", "clamp", "fit", "union", "clip", "copy"):
+                    if self._looks_like_pygame_rect(fn.value):
+                        return True
+        if isinstance(value_node, ast.expr):
+            return self._looks_like_pygame_rect(value_node)
+        return False
+
     def _looks_like_pygame_rect(self, value_node: ast.expr) -> bool:
         """True если receiver — pygame.Rect или переменная, хранящая PYFRECT."""
         name = None
         if isinstance(value_node, ast.Name):
             name = value_node.id
+            if name in getattr(self, "_pygame_rect_vars", ()):
+                return True
+            if name in getattr(self, "_pygame_global_rect_vars", ()) and not (
+                self.current_func and name in self.current_func.local_vars
+            ):
+                return True
+        elif isinstance(value_node, ast.Call):
+            fn = value_node.func
+            if isinstance(fn, ast.Name) and fn.id in ("Rect", "pygame_Rect", "pg_Rect") and "Rect" not in self.module.classes:
+                return True
+            if isinstance(fn, ast.Attribute):
+                if fn.attr == "Rect" and "Rect" not in self.module.classes:
+                    return True
+                if fn.attr == "get_rect":
+                    return True
+                if fn.attr in ("move", "inflate", "clamp", "fit", "union", "clip", "copy"):
+                    return self._looks_like_pygame_rect(fn.value)
         elif isinstance(value_node, ast.Attribute):
             name = value_node.attr
         if name and ("rect" in name.lower() or name.lower() in ("r", "hitbox")):
