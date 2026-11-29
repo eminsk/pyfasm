@@ -92,7 +92,7 @@ class FasmExporter:
                 except Exception:
                     pass
             if not inc_dst.exists():
-                shutil.copytree(inc_src, inc_dst)
+                shutil.copytree(inc_src, inc_dst, ignore_dangling_symlinks=True)
 
             # On Linux/macOS, ensure lowercase symlinks exist
             if os.name != "nt":

@@ -1,3 +1,11 @@
+python3-pyfasm64 (2.3.7-1) stable; urgency=medium
+
+  * Release version 2.3.7.
+  * Fix Windows/NTFS case-colliding symlinks in include/API (advapi32.inc, comctl32.inc, comdlg32.inc) and add ignore_dangling_symlinks=True in FasmExporter.export.
+  * codegen: track pygame.Rect variables & Rect-returning calls (_pygame_rect_vars) across arbitrary names; add point-attr getters/setters for topleft/topright/bottomleft/bottomright/mid*/size.
+
+ -- eminsk <M_N_N@tut.by>  Sun, 29 Nov 2026 20:38:00 +0000
+
 python3-pyfasm64 (2.3.6-1) stable; urgency=medium
 
   * Release version 2.3.6.

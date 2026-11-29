@@ -1054,3 +1054,48 @@ def main():
     ]
 
 
+def test_pygame_rect_arbitrary_var_names_and_api_includes(tmp_path: Path):
+    from pyfasm.compiler import PyFasmCompiler
+
+    api_dir = Path(__file__).resolve().parents[1] / "src" / "pyfasm" / "include" / "API"
+    for inc in ("ADVAPI32.INC", "COMCTL32.INC", "COMDLG32.INC"):
+        p = api_dir / inc
+        assert p.is_file() and not p.is_symlink() and p.stat().st_size > 1000, f"Broken include: {p}"
+
+    src = tmp_path / "rect_vars.py"
+    src.write_text(
+        """import pygame
+
+def main() -> int:
+    pygame.init()
+    box = pygame.Rect(10, 20, 40, 30)
+    shifted = box.move(5, 10)
+    tlx, tly = shifted.topleft
+    brx, bry = shifted.bottomright
+    print(box.right, box.bottom, tlx, tly, brx, bry)
+    box.topleft = (100, 200)
+    print(box.x, box.y)
+    box.bottomright = (240, 230)
+    print(box.x, box.y)
+    pygame.quit()
+    return 0
+""",
+        encoding="utf-8",
+    )
+    compiler = PyFasmCompiler()
+    if sys.platform != "win32":
+        asm = compiler.compile_source_to_asm(src.read_text(encoding="utf-8"), target="win64")
+        assert "add rax, [r8 + 64]" in asm
+        return
+
+    exe = tmp_path / "rect_vars.exe"
+    ok, out_exe, log = compiler.compile_file(str(src), output_binary=str(exe), target="win64")
+    assert ok, f"Compilation failed:\n{log}"
+    r = subprocess.run([out_exe], capture_output=True, text=True, encoding="utf-8", timeout=10)
+    assert r.returncode == 0, f"stderr: {r.stderr}\nstdout: {r.stdout}"
+    assert r.stdout.splitlines() == [
+        "50 50 15 30 55 60",
+        "100 200",
+        "200 200",
+    ]
+

@@ -5,6 +5,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
+## [2.3.7] - 2026-11-29
+
+### Fixed
+- **Windows / NTFS API includes (`src/pyfasm/include/API/`)**: Removed POSIX case-colliding symlinks (`advapi32.inc`, `comctl32.inc`, `comdlg32.inc`) from git that overwrote `ADVAPI32.INC`, `COMCTL32.INC`, and `COMDLG32.INC` with 0-byte dangling symlinks on Windows checkout, causing `FasmExporter.export` (`shutil.copytree`) to fail with `[WinError 1921]`. Runtime dynamic case-folding on Linux/macOS remains active cleanly.
+- **`fasm_exporter.py`**: Added `ignore_dangling_symlinks=True` when copying include trees.
+- **`codegen_x64.py` (`pygame.Rect` tracking & property codegen)**: Added flow-sensitive `_pygame_rect_vars` / `_pygame_global_rect_vars` tracking across arbitrary variable names (`r1 = pygame.Rect(...)`, `box = Rect(...)`, `shifted = box.move(...)`, `surf.get_rect()`, `inflate`, `copy`, `clamp`). Fixed `rect.topleft`, `rect.topright`, `rect.bottomleft`, `rect.bottomright`, `rect.midtop`, `rect.midbottom`, `rect.midleft`, `rect.midright`, and `rect.size` getters and coordinate setters so non-`center` anchors position `x`/`y` accurately.
+
+---
+
 ## [2.3.4] - 2026-11-23
 
 ### Fixed
