@@ -8,11 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ## [Unreleased]
 
 ### Fixed
+- Bind required/optional keyword-only parameters in known native calls, including methods and inherited constructors; capture nonconstant keyword defaults at definition time and reject positional/unknown/missing constructor arguments with E3004.
 - Validate Python scope/control-flow constraints beyond AST parsing without executing project code; reject invalid return/break/continue/yield placement, duplicate parameters/keywords and invalid global declarations with E1001, including imported modules.
 - Evaluate nonconstant defaults of ordinary module functions and methods at their definition position, retaining shared mutable values and captured references across calls and inherited constructors. Lifted closures retain their separate existing mechanism.
 - Route list-valued field/expression `append` calls to the list runtime, evaluate receiver before item, and return None.
 - Preserve Python evaluation order in native user-function/method calls, including keyword expressions, nested calls, literal argument unpacking and captured indirect callables. Stage evaluated values separately from ABI parameter order.
-- Validate known native call binding with E3004: missing/excess/duplicate/unknown keyword and positional-only violations. Reject unsupported variadic/keyword-only signatures and dynamic unpacking explicitly; retain literal tuple/list unpacking.
+- Validate known native call binding with E3004: missing/excess/duplicate/unknown keyword and positional-only violations. Reject unsupported variadic signatures and dynamic unpacking explicitly; retain literal tuple/list unpacking.
 - Reject unresolved native symbols with E3001 in default and strict modes; reject unimplemented module/class attributes with E3003 instead of emitting zero-returning placeholders.
 - Synchronize packaged README copies with the repository documentation.
 - Convert integer and boolean arguments to the native float parameter representation after binding positional, keyword and default arguments, including method and stack arguments.

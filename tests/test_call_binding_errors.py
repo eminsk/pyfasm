@@ -15,9 +15,10 @@ from pyfasm import PyFasmCompiler
     ('def f(a: int, /):\n    return a', 'f(a=1)', 'Positional-only'),
     ('def f(a: int):\n    return a', 'f(**{"a": 1})', '**kwargs'),
     ('def f(a: int):\n    return a', 'f(*values)', 'dynamically unpacked'),
-    ('def f(*args):\n    return 1', 'f(1)', 'variadic or keyword-only'),
-    ('def f(**kwargs):\n    return 1', 'f(a=1)', 'variadic or keyword-only'),
-    ('def f(*, a: int = 1):\n    return 1', 'f(a=2)', 'variadic or keyword-only'),
+    ('def f(*args):\n    return 1', 'f(1)', 'variadic'),
+    ('def f(**kwargs):\n    return 1', 'f(a=1)', 'variadic'),
+    ('def f(*, a: int):\n    return a', 'f()', 'Missing required'),
+    ('def f(*, a: int):\n    return a', 'f(2)', 'Too many positional'),
 ])
 def test_invalid_or_unsupported_binding_rejected(tmp_path, definition, call, reason):
     entry = tmp_path / 'main.py'

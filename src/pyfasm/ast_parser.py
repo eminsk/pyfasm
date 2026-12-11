@@ -2523,7 +2523,9 @@ class AstAnalyzer:
         assignments = []
         if node.name.startswith(("_pyfasm_closure_", "_pyfasm_nested_", "_pyfasm_lambda_", "_pyfasm_genexp_")):
             return assignments
-        for index, default in enumerate(node.args.defaults):
+        default_slots = [(node.args.defaults, i, value) for i, value in enumerate(node.args.defaults)]
+        default_slots += [(node.args.kw_defaults, i, value) for i, value in enumerate(node.args.kw_defaults) if value is not None]
+        for container, index, default in default_slots:
             if isinstance(default, ast.Constant):
                 continue
             self._default_storage_counter += 1
@@ -2538,7 +2540,7 @@ class AstAnalyzer:
             ), default))
             reference = ast.copy_location(ast.Name(id=storage, ctx=ast.Load()), default)
             reference._pyfasm_default_expression = default
-            node.args.defaults[index] = reference
+            container[index] = reference
         return assignments
 
     def _extract_top_level_and_functions(
@@ -3076,6 +3078,7 @@ class AstAnalyzer:
         ctor_sym = FunctionSymbol(
             name=cls_name,
             args=ctor_args,
+            ast_node=init_fn.ast_node if init_fn else None,
             defaults=list(getattr(init_fn, "defaults", [])) if init_fn else [],
             return_type=InstanceType(class_name=cls_name),
             stack_size=64
@@ -3956,7 +3959,7 @@ class AstAnalyzer:
         offset = 8
 
         # Process function arguments (include posonlyargs if present)
-        all_ast_args = list(getattr(node.args, "posonlyargs", [])) + list(node.args.args)
+        all_ast_args = list(getattr(node.args, "posonlyargs", [])) + list(node.args.args) + list(node.args.kwonlyargs)
         for idx, arg in enumerate(all_ast_args):
             arg_name = arg.arg
             arg_type = TYPE_INT
