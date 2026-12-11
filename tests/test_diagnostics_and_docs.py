@@ -141,14 +141,15 @@ def test_warnings_and_strict_mode_promotion(tmp_path: Path):
     compiler = PyFasmCompiler()
 
     ok_default, rep_default = compiler.check_file(str(src), target="win64", strict=False)
-    assert ok_default
+    assert not ok_default
     assert isinstance(rep_default, DiagnosticReport)
     assert all(isinstance(d, CompilerDiagnostic) for d in rep_default.items)
     warn_codes = {d.code for d in rep_default.warnings}
-    assert {"W2004", "W2005", "W2006", "W3001"}.issubset(warn_codes)
+    assert {"W2004", "W2005", "W2006"}.issubset(warn_codes)
+    assert "E3001" in {d.code for d in rep_default.errors}
     formatted_warn = rep_default.format_all()
     assert "warning[W2005]" in formatted_warn
-    assert "warning[W3001]" in formatted_warn
+    assert "error[E3001]" in formatted_warn
 
     ok_strict, rep_strict = compiler.check_file(str(src), target="win64", strict=True)
     assert not ok_strict
@@ -210,8 +211,8 @@ def test_cli_check_and_compile_strict(tmp_path: Path):
         text=True,
         timeout=15,
     )
-    assert res_warn.returncode == 0
-    assert "warning[W3001]" in res_warn.stderr
+    assert res_warn.returncode == 1
+    assert "error[E3001]" in res_warn.stderr
 
     res_strict = subprocess.run(
         [sys.executable, "-m", "pyfasm64", "check", str(warn_src), "--strict"],

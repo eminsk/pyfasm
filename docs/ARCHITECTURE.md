@@ -21,7 +21,7 @@
   │                       │  Inline PE64 .rsrc icons (icon_resource.py) + DLL .reloc section
   │                       │  Modular output: main.asm, constants.inc, runtime.inc, functions.inc, imports.inc
   └───────────┬───────────┘
-              │ FASM Assembly + W3001 diagnostics
+              │ FASM Assembly + E3001/E3003 diagnostics
               ▼
   ┌───────────────────────┐
   │ PeepholeOptimizer     │  Safe push/pop collapse, redundant reload & dead-store elimination

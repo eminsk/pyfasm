@@ -11,7 +11,7 @@ Welcome to the official documentation for **PyFASM64** (`pyfasm` / `pyfasm64`) �
 | [**Getting Started**](GETTING_STARTED.md) | New & existing users | Installation, single-file & multi-package project structure, DLL creation, cross-compilation, and bundling |
 | [**Language & Compatibility Reference**](LANGUAGE_REFERENCE.md) | Developers writing native PyFASM64 code | Supported types, OOP, inheritance, `@property`, magic methods (dunders), imports, stdlib, and limits |
 | [**CLI & Python API Reference**](CLI_AND_API.md) | Automation, CI & library users | All CLI commands (`compile`, `check`, `emit-asm`, `bundle`, `clean`, `docs`), `--strict`, and Python API |
-| [**Compiler Diagnostics & Error Codes**](ERRORS.md) | Troubleshooting & strict builds | Full reference of `E1001`–`E4002` and `W2004`–`W3001` diagnostics with examples and fixes |
+| [**Compiler Diagnostics & Error Codes**](ERRORS.md) | Troubleshooting & strict builds | Compiler errors and warnings, with examples and fixes |
 | [**Architecture & ABI Internals**](ARCHITECTURE.md) | Contributors & low-level engineers | Pipeline, memory layouts, Win64 / System V ABI, callee-saved preservation, PE64 `.rsrc` & `.reloc` |
 | [**Полное руководство на русском языке (RU)**](GUIDE_RU.md) | Русскоязычные пользователи | Полный гайд: установка, структура проекта, классы и импорты, `check --strict` и диагностика ошибок |
 
