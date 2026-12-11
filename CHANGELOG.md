@@ -5,6 +5,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
+## [2.3.8] - 2026-12-11
+
+### Fixed
+- Select the nearest project virtual environment; discover editable path-only `.pth` installs and `src/` modules without executing package code.
+- Resolve parent-relative imports and `from package import submodule`; validate imported third-party Python sources and respect PEP 263 source encodings.
+- Detect nested and ABI-tagged native extensions. Report unresolved imports as `W2006` (`E2006` with `--strict`).
+- Preserve Windows launcher stdout/stderr and child exit status, quote directory launch commands, and isolate extraction caches per build.
+- Preserve media, archive, JSON and EXE resources; copy the selected environment consistently to `.venv` and avoid overwriting existing ZIP files.
+
+### Documentation
+- Document native adapter limitations and why copying a virtual environment does not provide a relocatable standalone Python runtime.
+- Add dependency and launcher regression tests, including compilation and executable checks.
+
+---
+
 ## [2.3.7] - 2026-11-29
 
 ### Fixed

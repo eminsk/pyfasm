@@ -9,11 +9,12 @@ import os
 import shutil
 import subprocess
 import sys
-import time
+import uuid
 import zipfile
 from pathlib import Path
 from typing import Optional, Tuple, List
 from pyfasm.fasm_runner import FasmRunner
+from pyfasm.module_discovery import find_project_venv
 
 
 class ProjectBundler:
@@ -42,6 +43,8 @@ class ProjectBundler:
         proj_dir_posix = str(proj_dir_path).replace("\\", "/")
         entry_rel = Path(entry_script).name
         app_name_safe = "".join(c if c.isalnum() else "_" for c in app_title)
+        if build_stamp:
+            app_name_safe += "_" + "".join(c if c.isalnum() else "_" for c in build_stamp)
 
         def _fasm_db_str(s: str) -> str:
             return "'" + s.replace("'", "', 39, '") + "'"
@@ -60,14 +63,11 @@ class ProjectBundler:
         gil_arg = "-X gil=0 " if is_freethreaded else ""
 
         # Project venv Python resolution
-        proj_venv_win = proj_dir_path / ".venv" / "Scripts" / "python.exe"
-        if not proj_venv_win.exists():
-            proj_venv_win = proj_dir_path.parent / ".venv" / "Scripts" / "python.exe"
+        environment = find_project_venv(proj_dir_path)
+        proj_venv_win = (environment or (proj_dir_path / ".venv")) / "Scripts" / "python.exe"
         proj_venv_win_str = str(proj_venv_win.resolve()).replace("/", "\\") if proj_venv_win.exists() else ""
 
-        proj_venv_posix = proj_dir_path / ".venv" / "bin" / "python"
-        if not proj_venv_posix.exists():
-            proj_venv_posix = proj_dir_path.parent / ".venv" / "bin" / "python"
+        proj_venv_posix = (environment or (proj_dir_path / ".venv")) / "bin" / "python"
         proj_venv_posix_str = str(proj_venv_posix.resolve()).replace("\\", "/") if proj_venv_posix.exists() else ""
 
         # ---------------------------------------------------------------------
@@ -260,14 +260,15 @@ section '.data' data readable writeable
     env_unbuf_name  db 'PYTHONUNBUFFERED', 0
     env_unbuf_val   db '1', 0
 
-    cmd_prefix      db 'cmd.exe /c if exist "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}\\{stamp_file}" (call "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}\\run.bat") else (mkdir "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}" & tar -xf "', 0
-    cmd_mid         db '" -C "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}" & echo 1 > "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}\\{stamp_file}" & call "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}\\run.bat")', 0
+    cmd_prefix      db 'cmd.exe /d /c if exist "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}\\{stamp_file}" (call "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}\\run.bat") else (if not exist "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}" mkdir "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}" & tar -xf "', 0
+    cmd_mid         db '" -C "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}" && echo 1 > "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}\\{stamp_file}" && call "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}\\run.bat")', 0
 
     sz_self_exe     rb 1024
     sz_full_cmd     rb 8192
 
     startup_info    STARTUPINFO
     process_info    PROCESS_INFORMATION
+    exit_code       dd 1
 
 section '.text' code readable executable
 
@@ -325,7 +326,7 @@ start:
     lea     rdx, [sz_full_cmd]
     xor     r8d, r8d
     xor     r9d, r9d
-    mov     qword [rsp + 32], 0                 ; bInheritHandles
+    mov     qword [rsp + 32], 1                 ; inherit redirected standard streams
     mov     qword [rsp + 40], {creation_flags}  ; dwCreationFlags
     mov     qword [rsp + 48], 0                 ; lpEnvironment
     mov     qword [rsp + 56], 0                 ; lpCurrentDirectory
@@ -344,11 +345,15 @@ start:
     call    [WaitForSingleObject]
 
     mov     rcx, [process_info.hProcess]
+    lea     rdx, [exit_code]
+    call    [GetExitCodeProcess]
+
+    mov     rcx, [process_info.hProcess]
     call    [CloseHandle]
     mov     rcx, [process_info.hThread]
     call    [CloseHandle]
 
-    xor     ecx, ecx
+    mov     ecx, [exit_code]
     call    [ExitProcess]
 
 .exit_err:
@@ -364,6 +369,7 @@ section '.idata' import data readable writeable
            GetStartupInfoA, 'GetStartupInfoA', \\
            CreateProcessA, 'CreateProcessA', \\
            WaitForSingleObject, 'WaitForSingleObject', \\
+           GetExitCodeProcess, 'GetExitCodeProcess', \\
            CloseHandle, 'CloseHandle', \\
            ExitProcess, 'ExitProcess'
 """
@@ -378,7 +384,9 @@ section '.idata' import data readable writeable
             script_win = str(Path(entry_script).resolve())
             proj_dir = str(proj_dir_path.resolve())
             cmd_run = f'if exist "{proj_venv_win_str}" ("{proj_venv_win_str}" {gil_arg}"{script_win}") else if exist "%USERPROFILE%\\.local\\bin\\uv.exe" ("%USERPROFILE%\\.local\\bin\\uv.exe" run python {gil_arg}"{script_win}") else (python {gil_arg}"{script_win}")' if proj_venv_win_str else f'python {gil_arg}"{script_win}"'
-            cmd_full_win = f'cmd.exe /c {cmd_run}'
+            if not proj_venv_win_str and os.name == "nt":
+                cmd_run = f'"{sys.executable}" {gil_arg}"{script_win}"'
+            cmd_full_win = f'cmd.exe /d /s /c "{cmd_run}"'
 
             win_asm = f"""; ============================================================
 ; PyFASM Native Project Bootstrapper & Launcher (Windows PE64)
@@ -397,6 +405,7 @@ section '.data' data readable writeable
 
     startup_info    STARTUPINFO
     process_info    PROCESS_INFORMATION
+    exit_code       dd 1
 
 section '.text' code readable executable
 
@@ -417,7 +426,7 @@ start:
     lea     rdx, [python_cmd]
     xor     r8d, r8d
     xor     r9d, r9d
-    mov     qword [rsp + 32], 0
+    mov     qword [rsp + 32], 1
     mov     qword [rsp + 40], {creation_flags}
     mov     qword [rsp + 48], 0
     lea     rax, [work_dir]
@@ -436,11 +445,15 @@ start:
     call    [WaitForSingleObject]
 
     mov     rcx, [process_info.hProcess]
+    lea     rdx, [exit_code]
+    call    [GetExitCodeProcess]
+
+    mov     rcx, [process_info.hProcess]
     call    [CloseHandle]
     mov     rcx, [process_info.hThread]
     call    [CloseHandle]
 
-    xor     ecx, ecx
+    mov     ecx, [exit_code]
     call    [ExitProcess]
 
 .exit_err:
@@ -456,6 +469,7 @@ section '.idata' import data readable writeable
            CreateProcessA, 'CreateProcessA', \\
            WaitForSingleObject, 'WaitForSingleObject', \\
            CloseHandle, 'CloseHandle', \\
+           GetExitCodeProcess, 'GetExitCodeProcess', \\
            ExitProcess, 'ExitProcess'
 """
             if icon_path and Path(icon_path).exists():
@@ -484,8 +498,17 @@ section '.idata' import data readable writeable
         Returns (success: bool, output_binary_path: str, log_message: str).
         """
         proj_path = Path(project_dir).resolve()
-        if not proj_path.exists():
+        if not proj_path.is_dir():
             return False, "", f"Project directory not found: {project_dir}"
+
+        if (target or "").lower() not in ("win64", "linux", "macos", "apple"):
+            return False, "", f"Unsupported bundle target: {target}"
+
+        if include_venv and find_project_venv(proj_path) is None:
+            return False, "", "--include-venv requires an existing project .venv or venv environment."
+
+        if entry_script and not Path(entry_script).is_absolute():
+            entry_script = str(proj_path / entry_script)
 
         # Detect entry script if not provided
         if not entry_script:
@@ -503,10 +526,12 @@ section '.idata' import data readable writeable
                     entry_script = str(cand_file)
                     break
 
-        if not entry_script or not Path(entry_script).exists():
+        if not entry_script or not Path(entry_script).is_file():
             return False, "", f"Could not determine entry script in {project_dir}"
 
         entry_path = Path(entry_script).resolve()
+        if proj_path not in entry_path.parents:
+            return False, "", "The entry script must be inside the project directory."
         if not icon_path and (proj_path / "icon.ico").exists():
             icon_path = str((proj_path / "icon.ico").resolve())
 
@@ -527,8 +552,10 @@ section '.idata' import data readable writeable
             elif out_bin.suffix.lower() == ".macho":
                 target_norm = "macos"
 
+        out_bin.parent.mkdir(parents=True, exist_ok=True)
+
         # Generate Launcher Assembly with unique build stamp
-        build_stamp = f".stamp_{int(time.time())}"
+        build_stamp = f".stamp_{uuid.uuid4().hex}"
         asm_content = self.generate_launcher_asm(
             entry_script=str(entry_path),
             is_gui=is_gui,
@@ -552,7 +579,7 @@ section '.idata' import data readable writeable
 
         # If onefile: package project files, tools (ffmpeg, mpv), and configs into appended payload
         if onefile:
-            payload_path = out_bin.with_suffix(".zip")
+            payload_path = out_bin.parent / f".pyfasm-payload-{uuid.uuid4().hex}.zip"
             with zipfile.ZipFile(payload_path, "w", zipfile.ZIP_DEFLATED) as zf:
                 # 1. Add all .py files and configs
                 skip_dirs = {
@@ -560,11 +587,10 @@ section '.idata' import data readable writeable
                     ".vscode", ".zed", "ini_backups", "logs", ".kilocode", "FASM", "dist", "build", "fasm_export",
                     "thumbnail_cache", ".cache", "cache"
                 }
-                if not include_venv:
-                    skip_dirs.update({".venv", "venv"})
+                # Add only the selected environment, under one consistent name.
+                skip_dirs.update({".venv", "venv"})
                 skip_exts = {
-                    ".mp4", ".mkv", ".avi", ".webm", ".ts", ".iso", ".zip",
-                    ".tar", ".gz", ".log", ".tmp", ".pyc", ".exe", ".pdb", ".obj", ".o", ".lib", ".a", ".map", ".bak", ".temp"
+                    ".log", ".tmp", ".pyc", ".pdb", ".obj", ".o", ".lib", ".a", ".map", ".bak", ".temp"
                 }
 
                 # Gather files
@@ -575,15 +601,27 @@ section '.idata' import data readable writeable
                         p = Path(root) / f
                         if p.suffix.lower() in skip_exts:
                             continue
-                        if f.endswith(".info.json"):
-                            continue
                         # Skip own output binary, payload zip, and intermediate launcher asm
                         if p.resolve() in (out_bin.resolve(), payload_path.resolve(), asm_file.resolve()):
                             continue
                         rel_path = str(p.relative_to(proj_path)).replace("\\", "/")
+                        if rel_path in ("run.bat", "run.sh"):
+                            continue
                         if rel_path not in added_arcnames:
                             zf.write(p, arcname=rel_path)
                             added_arcnames.add(rel_path)
+
+                if include_venv:
+                    environment = find_project_venv(proj_path)
+                    if environment:
+                        for root, dirs, files in os.walk(environment):
+                            dirs[:] = [d for d in dirs if d not in {"__pycache__", ".git", ".pytest_cache"}]
+                            for filename in files:
+                                path = Path(root) / filename
+                                archive_name = ".venv/" + path.relative_to(environment).as_posix()
+                                if archive_name not in added_arcnames:
+                                    zf.write(path, arcname=archive_name)
+                                    added_arcnames.add(archive_name)
 
                 # 2. Add runner scripts (run.bat and run.sh)
                 try:
