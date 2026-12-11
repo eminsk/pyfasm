@@ -25,6 +25,7 @@ Warnings (`Wxxxx`) still allow compilation to succeed in default mode (emitting 
 | **`E3002`** | `error` | Codegen | Native `min/max` keyword arguments are unsupported; use runtime bundling |
 | **`E3003`** | `error` | Codegen | Module or class attribute has no native implementation |
 | **`E3004`** | `error` | Codegen | Invalid or unsupported binding of a known native function/method call |
+| **`E3005`** | `error` | Codegen | Unsupported native exception semantics |
 | **`E4001`** | `error` | Assembler | FASM assembly error (includes `.asm` file, line number, instruction, and hint) |
 | **`E4002`** | `error` | Assembler | FASM assembler binary missing or failed to execute |
 
@@ -157,6 +158,30 @@ class-scope name resolution, complex decorators and introspection still require
 separate validation. Native user calls stage explicit arguments in Python
 evaluation order before placing them in ABI parameter order. Builtin/library
 adapters use separate code paths and require their own semantic validation.
+
+### `E3005` — Unsupported native exception semantics
+
+Native compilation rejects typed `except`/exception objects, `except*`, exception
+chaining, StopIteration payloads, try/finally without handlers, control transfers
+that leave a protected finally region, and try frames across generator suspension.
+These constructs previously could silently execute the wrong handler, skip cleanup,
+swallow an error or lose exception state. Use `bundle --include-runtime` when these
+Python semantics are needed.
+
+Local bare `except:` handles the implemented same-function error paths. Stack
+snapshots discard unfinished expression/call temporaries on entering that handler.
+Cross-function unwinding, exception objects, reraising identity and complete
+finally semantics are still unimplemented. A failure in a called function cannot
+currently be caught by its caller's native handler.
+
+Uncaught native assertion failures and zero divisors now terminate with status 1
+and a short diagnostic on stderr on Windows x64. `/`, `//`, and `%` guard integer
+and floating positive/negative zero. Bare raise without a local handler also fails;
+StopIteration retains its existing exhaustion protocol only for `__next__`.
+These are terminal native errors, without Python tracebacks or caller unwinding.
+Assertions use the shared truth-value path and evaluate their message expression
+only on failure; the terminal diagnostic reports the error kind, not the message
+value. The Linux/macOS syscall emission is not an execution validation on those OSes.
 
 ## Build-time and runtime errors
 

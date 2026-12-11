@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ## [Unreleased]
 
 ### Fixed
+- Stop native assertion failures, unhandled bare raises/StopIteration and zero divisors with an error instead of successful zero-valued fallbacks; write terminal error kinds to stderr. Guard floating `/`, `//`, `%` against both signed zeros.
+- Evaluate assert truth values through the common Python truthiness path and evaluate messages only on failure. Correct dictionary/set length offsets and negative floating zero in that path.
+- Restore per-invocation stack snapshots for local bare exception handlers after interrupted expressions/call staging. Reject unimplemented exception forms with E3005 instead of emitting misleading control flow; full cross-function unwinding remains unimplemented.
 - Bind required/optional keyword-only parameters in known native calls, including methods and inherited constructors; capture nonconstant keyword defaults at definition time and reject positional/unknown/missing constructor arguments with E3004.
 - Validate Python scope/control-flow constraints beyond AST parsing without executing project code; reject invalid return/break/continue/yield placement, duplicate parameters/keywords and invalid global declarations with E1001, including imported modules.
 - Evaluate nonconstant defaults of ordinary module functions and methods at their definition position, retaining shared mutable values and captured references across calls and inherited constructors. Lifted closures retain their separate existing mechanism.
