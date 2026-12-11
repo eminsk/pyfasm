@@ -2,8 +2,25 @@
 from __future__ import annotations
 
 import sys
+import sysconfig
+from importlib.machinery import ExtensionFileLoader, PathFinder
 from pathlib import Path
 from typing import List, Optional
+
+
+def is_native_stdlib_module(module_name: str) -> bool:
+    """Identify interpreter-native stdlib modules without importing their code.
+
+    Search only the base interpreter's standard-library locations: looking up a
+    user-supplied name through normal import hooks could execute package code.
+    """
+    root = module_name.split('.')[0]
+    if root in sys.builtin_module_names:
+        return True
+    paths = [sysconfig.get_path('stdlib'), sysconfig.get_path('platstdlib'),
+             sysconfig.get_config_var('DESTSHARED'), str(Path(sys.base_prefix) / 'DLLs')]
+    spec = PathFinder.find_spec(root, [str(path) for path in paths if path])
+    return spec is not None and isinstance(spec.loader, ExtensionFileLoader)
 
 
 def find_project_venv(project_root: Path) -> Optional[Path]:

@@ -57,6 +57,7 @@ RESERVED_FASM_KEYWORDS: Set[str] = {
     "format", "entry", "extrn", "public", "org", "align",
     "db", "dw", "dd", "dq", "rb", "rw", "rd", "rq", "dp", "df", "dt", "du",
     "macro", "struc", "virtual", "end", "repeat", "while", "if", "else",
+    "local", "proc", "endp", "endproc",
     "type", "size", "ptr", "near", "far", "short",
     "byte", "word", "dword", "pword", "qword", "tbyte", "dqword", "qqword",
     "as", "eq", "ne", "lt", "gt", "le", "ge", "eqtype", "defined", "used",
@@ -4681,6 +4682,8 @@ include 'functions.inc'
                 self.emit(f"mov rax, [rbp - {var.stack_offset}]", f"load {var.name}")
             elif (self.current_func and hasattr(self.current_func, "global_names") and expr.id in self.current_func.global_names) or (expr.id in self.module.global_vars):
                 self.emit(f"mov rax, [{safe_global_label(expr.id)}]", f"load global {expr.id}")
+            elif expr.id == "__file__" and getattr(expr, "_pyfasm_source_file", None):
+                self._emit_string_pointer("rax", expr._pyfasm_source_file)
             elif expr.id in self.module.functions:
                 safe_fn = safe_asm_label(expr.id)
                 self.emit(f"lea rax, [{safe_fn}]", f"address of {expr.id}")
