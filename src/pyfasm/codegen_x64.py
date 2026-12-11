@@ -161,6 +161,9 @@ BUILTIN_EXCEPTIONS_AND_SYMBOLS: Set[str] = {
 NATIVE_ERROR_TAGS = {
     "AssertionError": 1, "ZeroDivisionError": 2, "RuntimeError": 3,
     "StopIteration": 4, "unhandled raise": 5, "TypeError": 6,
+    "ValueError": 7, "LookupError": 8, "IndexError": 9, "KeyError": 10,
+    "ArithmeticError": 11, "OverflowError": 12, "Exception": 13,
+    "BaseException": 14, "NotImplementedError": 15,
 }
 
 class X64CodeGen:
@@ -395,13 +398,15 @@ class X64CodeGen:
 
     def _emit_exception_transfer(self, kind: str) -> None:
         self.emit(f"mov edx, {NATIVE_ERROR_TAGS[kind]}", f"native {kind} status")
+        self._forward_native_error()
+
+    def _forward_native_error(self) -> None:
         if self.try_stack:
-            self.emit("mov rax, 1", kind)
             self.emit(f"jmp {self.try_stack[-1]}")
         elif self.current_func:
             self.emit(f"jmp .error_epilog_{safe_asm_label(self.current_func.name)}", "propagate to generated caller")
         else:
-            self._emit_runtime_failure(kind)
+            self.emit("jmp _pyfasm_unhandled_native_exception")
 
     def _emit_native_status_check(self) -> None:
         success = self.new_label("native_call_ok")
@@ -424,9 +429,43 @@ class X64CodeGen:
         base = max([v.stack_offset for v in fn.local_vars.values()]
                    + [a.stack_offset for a in fn.args] + [0])
         nodes = [n for n in walk_local_scope(fn.ast_node) if isinstance(n, ast.Try)] if fn.ast_node else []
-        self._exception_slots = {id(node): base + (index + 1) * 8 for index, node in enumerate(nodes)}
-        self._exception_scratch_end = base + len(nodes) * 8
+        self._exception_slots = {id(node): base + index * 16 + 8 for index, node in enumerate(nodes)}
+        self._exception_scratch_end = base + len(nodes) * 16
         self.try_stack = []
+        self._active_exception_slots = []
+
+    def _builtin_exception_name(self, node: ast.AST) -> Optional[str]:
+        if not isinstance(node, ast.Name) or node.id not in NATIVE_ERROR_TAGS:
+            return None
+        name = node.id
+        if (name in self.module.functions or name in self.module.classes or name in self.module.global_vars
+                or (self.current_func and name in self.current_func.local_vars)):
+            return None
+        return name
+
+    def _handler_error_tags(self, node: ast.AST) -> Set[int]:
+        if isinstance(node, ast.Tuple):
+            tags = set()
+            for item in node.elts:
+                if isinstance(item, ast.Tuple):
+                    self._exception_semantics_error(item, "Nested exception-type tuples are not valid Python handlers")
+                else:
+                    tags.update(self._handler_error_tags(item))
+            return tags
+        name = self._builtin_exception_name(node)
+        if name is None:
+            self._exception_semantics_error(node, "Native exception handlers require a supported unshadowed builtin exception type")
+            return set()
+        if name == "BaseException":
+            return set(NATIVE_ERROR_TAGS.values())
+        if name == "Exception":
+            return set(NATIVE_ERROR_TAGS.values()) - {NATIVE_ERROR_TAGS['BaseException']}
+        hierarchy = {
+            "ArithmeticError": ("ArithmeticError", "ZeroDivisionError", "OverflowError"),
+            "LookupError": ("LookupError", "IndexError", "KeyError"),
+            "RuntimeError": ("RuntimeError", "NotImplementedError"),
+        }
+        return {NATIVE_ERROR_TAGS[item] for item in hierarchy.get(name, (name,))}
 
     @staticmethod
     def _exits_finally_region(node: ast.AST, loop_depth: int = 0) -> bool:
@@ -2593,6 +2632,14 @@ include 'functions.inc'
         self.emit_raw(f".epilog_{safe_asm_label(fn.name)}:")
         self.emit("xor edx, edx", "generated-call success status")
         self.emit_raw(f".error_epilog_{safe_asm_label(fn.name)}:")
+        if getattr(fn.ast_node, "name", None) == "__next__":
+            not_exhausted = self.new_label("next_not_exhausted")
+            self.emit(f"cmp edx, {NATIVE_ERROR_TAGS['StopIteration']}")
+            self.emit(f"jne {not_exhausted}")
+            self.emit("mov qword [_pyfasm_stop_iter], 1", "exhaust only after iterator cleanup")
+            self.emit("xor eax, eax")
+            self.emit("xor edx, edx")
+            self.emit_raw(f"{not_exhausted}:")
         for reg, off in reversed(save_offsets):
             self.emit(f"mov {reg}, [rbp - {off}]", f"restore callee-saved {reg}")
         self.emit("mov rsp, rbp")
@@ -3647,11 +3694,9 @@ include 'functions.inc'
             self._exception_semantics_error(stmt, "Native exception groups and except* handlers are not implemented")
 
         elif isinstance(stmt, ast.Try):
-            if not stmt.handlers:
-                self._exception_semantics_error(stmt, "Native exception propagation through try/finally without a handler is not implemented")
             for handler in stmt.handlers:
-                if handler.type is not None or handler.name:
-                    self._exception_semantics_error(handler, "Native typed exception handlers and exception objects are not implemented")
+                if handler.name:
+                    self._exception_semantics_error(handler, "Native exception objects bound by 'except ... as name' are not implemented")
             if stmt.finalbody:
                 for root in stmt.body + stmt.orelse + [s for h in stmt.handlers for s in h.body]:
                     if self._exits_finally_region(root):
@@ -3659,11 +3704,13 @@ include 'functions.inc'
             if any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in ast.walk(stmt)):
                 self._exception_semantics_error(stmt, "Native exception frames across generator suspension are not implemented")
             lbl_except = self.new_label("except")
+            lbl_unhandled = self.new_label("try_unhandled")
             lbl_orelse = self.new_label("try_orelse")
             lbl_finally = self.new_label("try_finally")
             lbl_end = self.new_label("try_end")
 
             snapshot = self._exception_slots[id(stmt)]
+            saved_error = snapshot + 8
             self.emit(f"mov [rbp - {snapshot}], rsp", "save stack at local try entry")
             self.try_stack.append(lbl_except)
             for s in stmt.body:
@@ -3677,20 +3724,43 @@ include 'functions.inc'
 
             self.emit_raw(f"{lbl_except}:")
             self.emit(f"mov rsp, [rbp - {snapshot}]", "discard unfinished expression temporaries")
+            self.emit(f"mov [rbp - {saved_error}], edx", "save active exception tag")
             for handler in stmt.handlers:
-                if handler.name and self.current_func:
-                    var = self.current_func.local_vars.get(handler.name)
-                    if var:
-                        self.emit(f"mov [rbp - {var.stack_offset}], rax", f"store exc in {handler.name}")
+                next_handler = self.new_label("next_handler")
+                if handler.type is not None:
+                    matched = self.new_label("handler_matched")
+                    for tag in sorted(self._handler_error_tags(handler.type)):
+                        self.emit(f"cmp edx, {tag}")
+                        self.emit(f"je {matched}")
+                    self.emit(f"jmp {next_handler}")
+                    self.emit_raw(f"{matched}:")
+                self._active_exception_slots.append(saved_error)
+                self.try_stack.append(lbl_unhandled)
                 for s in handler.body:
                     self._generate_statement(s)
-            self.emit(f"jmp {lbl_finally}")
+                self.try_stack.pop()
+                self._active_exception_slots.pop()
+                self.emit(f"jmp {lbl_finally}", "execute only the first matching handler")
+                self.emit_raw(f"{next_handler}:")
+            self.emit(f"jmp {lbl_unhandled}", "no handler matched")
 
             if stmt.orelse:
                 self.emit_raw(f"{lbl_orelse}:")
+                self.try_stack.append(lbl_unhandled)
                 for s in stmt.orelse:
                     self._generate_statement(s)
+                self.try_stack.pop()
                 self.emit(f"jmp {lbl_finally}")
+
+            self.emit_raw(f"{lbl_unhandled}:")
+            self.emit(f"mov rsp, [rbp - {snapshot}]", "unwind handler or else temporaries")
+            self.emit(f"mov [rbp - {saved_error}], edx", "preserve pending exception through cleanup")
+            self._active_exception_slots.append(saved_error)
+            for s in stmt.finalbody:
+                self._generate_statement(s)
+            self._active_exception_slots.pop()
+            self.emit(f"mov edx, [rbp - {saved_error}]")
+            self._forward_native_error()
 
             self.emit_raw(f"{lbl_finally}:")
             if stmt.finalbody:
@@ -3701,33 +3771,27 @@ include 'functions.inc'
         elif isinstance(stmt, ast.Raise):
             if stmt.cause is not None:
                 self._exception_semantics_error(stmt, "Native exception chaining is not implemented")
-            is_stop_iter = False
-            if isinstance(stmt.exc, ast.Name) and stmt.exc.id == "StopIteration":
-                is_stop_iter = True
-            elif isinstance(stmt.exc, ast.Call) and isinstance(stmt.exc.func, ast.Name) and stmt.exc.func.id == "StopIteration":
-                is_stop_iter = True
+            exception_type = stmt.exc.func if isinstance(stmt.exc, ast.Call) else stmt.exc
+            kind = self._builtin_exception_name(exception_type)
+            if isinstance(stmt.exc, ast.Call):
                 if stmt.exc.args or stmt.exc.keywords:
-                    self._exception_semantics_error(stmt, "Native StopIteration payloads are not implemented")
-
-            if is_stop_iter:
-                self.emit("mov rax, 1")
-                if self.try_stack:
-                    self.emit(f"jmp {self.try_stack[-1]}", "jump to active except handler")
-                elif self.current_func and getattr(self.current_func.ast_node, "name", None) == "__next__":
+                    self._exception_semantics_error(stmt, "Native exception payloads are not implemented")
+            if stmt.exc is None:
+                if self._active_exception_slots:
+                    self.emit(f"mov edx, [rbp - {self._active_exception_slots[-1]}]", "reraise active local exception")
+                    self._forward_native_error()
+                else:
+                    self._emit_exception_transfer("RuntimeError")
+            elif kind:
+                if (kind == 'StopIteration' and not self.try_stack and self.current_func
+                        and getattr(self.current_func.ast_node, "name", None) == "__next__"):
                     self.emit("mov qword [_pyfasm_stop_iter], 1", "signal iterator exhaustion")
                     self.emit("xor eax, eax", "return from __next__ on StopIteration")
                     self._emit_func_exit()
                 else:
-                    self._emit_exception_transfer("StopIteration")
+                    self._emit_exception_transfer(kind)
             else:
-                if stmt.exc:
-                    self._generate_expr(stmt.exc)
-                else:
-                    self.emit("mov rax, 1", "default error code")
-                if self.try_stack:
-                    self.emit(f"jmp {self.try_stack[-1]}", "jump to active except handler")
-                else:
-                    self._emit_exception_transfer("RuntimeError" if stmt.exc is None else "unhandled raise")
+                self._exception_semantics_error(stmt, "Native raise requires a supported builtin exception class without a payload")
 
         elif isinstance(stmt, ast.Assert):
             lbl_ok = self.new_label("assert_ok")

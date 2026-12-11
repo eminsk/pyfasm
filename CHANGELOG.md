@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ## [Unreleased]
 
 ### Fixed
+- Match supported builtin native exception tags by the first applicable typed/tuple handler and basic exception hierarchy. Support payload-free builtin raises and preserve local reraises through intervening calls.
+- Execute native finally cleanup on normal/error paths, unmatched handlers and failures in except/else; a cleanup error replaces the pending tag. Exception objects, payloads and protected return/break/continue remain unsupported.
 - Propagate implemented native errors through generated direct/indirect calls, recursion, methods, constructors and closures using RAX result / EDX status, with checks before consuming results. Preserve the foreign/runtime ABI and turn uncaught executable-boundary status into an explicit error; callback and generator boundaries remain separate work.
 - Stop native assertion failures, unhandled bare raises/StopIteration and zero divisors with an error instead of successful zero-valued fallbacks; write terminal error kinds to stderr. Guard floating `/`, `//`, `%` against both signed zeros.
 - Evaluate assert truth values through the common Python truthiness path and evaluate messages only on failure. Correct dictionary/set length offsets and negative floating zero in that path.
