@@ -9,7 +9,7 @@ import re
 import struct
 import sys
 import tokenize
-from pyfasm.module_discovery import discover_site_packages, find_binary_module, has_binary_extension
+from pyfasm.module_discovery import discover_site_packages, find_binary_module, has_binary_extension, is_native_stdlib_module
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Any, Set, Tuple
@@ -1702,7 +1702,9 @@ class AstAnalyzer:
                 resolved = self._resolve_local_module(mod_name, current_dir)
                 if resolved is not None:
                     return
-            if root in KNOWN_UNSUPPORTED_EXTERNAL_MODULES or self._is_binary_site_package(mod_name.split(".")[0]):
+            if (root in KNOWN_UNSUPPORTED_EXTERNAL_MODULES
+                    or is_native_stdlib_module(mod_name)
+                    or self._is_binary_site_package(mod_name.split(".")[0])):
                 ln, col, end_col = self._ast_span(imp_node)
                 module.diagnostics.append(
                     CompilerDiagnostic(
@@ -2327,6 +2329,11 @@ class AstAnalyzer:
         pending_routes = self._prepare_fastapi_routes_in_tree(tree, mod_prefix=mod_prefix_pre)
 
         self._validate_ast_tree(tree, module, str(real_path), source_code, current_dir=real_path.parent)
+        # Keep module provenance on each load: imported modules and their top-level
+        # statements may later share a generated initialization function.
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and node.id == "__file__" and isinstance(node.ctx, ast.Load):
+                node._pyfasm_source_file = str(real_path)
         try:
             tree = preprocess_ast(tree, py_version=self.py_version, py_micro=self.py_micro)
         except Exception as e:
@@ -3381,6 +3388,8 @@ class AstAnalyzer:
                         return mod.global_var_types[prefixed_key]
                 if expr.id in mod.global_var_types:
                     return mod.global_var_types[expr.id]
+            if expr.id == "__file__" and getattr(expr, "_pyfasm_source_file", None):
+                return TYPE_STR
             return TYPE_INT
 
         elif isinstance(expr, ast.List):
