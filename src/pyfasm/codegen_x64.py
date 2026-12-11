@@ -328,6 +328,18 @@ class X64CodeGen:
             hint="Use a supported API or bundle the project with `--include-runtime` to use the original Python implementation.",
         ))
 
+    def _call_binding_error(self, node: ast.Call, message: str) -> None:
+        src_file = getattr(self.current_func, "source_file", None) if self.current_func else None
+        ln = getattr(node, "lineno", None)
+        col = getattr(node, "col_offset", None)
+        self.diagnostics.append(CompilerDiagnostic(
+            severity="error", code="E3004", message=message,
+            file_path=src_file, lineno=ln,
+            col_offset=col + 1 if col is not None else None,
+            source_line=extract_source_line(src_file, ln, getattr(self.module, "source_files", None)),
+            hint="Correct the function call or use `bundle --include-runtime` for unsupported argument binding.",
+        ))
+
     @property
     def features(self) -> Set[str]:
         feats = set()
@@ -780,23 +792,25 @@ class X64CodeGen:
 
         final_args: List[Optional[ast.AST]] = [None] * len(formal_args)
 
-        # Expand any ast.Starred positional arguments
+        signature = getattr(getattr(target_fn, "ast_node", None), "args", None)
+        if signature is not None and (signature.vararg or signature.kwarg or signature.kwonlyargs):
+            self._call_binding_error(call, f"Native call to '{target_fn.name}' does not support its variadic or keyword-only signature")
+        positional_only = {arg.arg for arg in getattr(signature, "posonlyargs", [])}
+
+        # A dynamically sized iterable cannot be expanded by guessing how many
+        # parameters remain. Literal sequences have a known binding shape.
         expanded_call_args: List[ast.AST] = []
         for a in call.args:
             if isinstance(a, ast.Starred):
-                remaining_needed = len(formal_args) - len(expanded_call_args)
-                if remaining_needed > 0:
-                    for s_idx in range(remaining_needed):
-                        sub_node = ast.Subscript(
-                            value=a.value,
-                            slice=ast.Constant(value=s_idx),
-                            ctx=ast.Load()
-                        )
-                        expanded_call_args.append(sub_node)
+                if isinstance(a.value, (ast.Tuple, ast.List)) and not any(isinstance(e, ast.Starred) for e in a.value.elts):
+                    expanded_call_args.extend(a.value.elts)
                 else:
-                    expanded_call_args.append(a.value)
+                    self._call_binding_error(call, f"Native call to '{target_fn.name}' cannot bind a dynamically unpacked positional argument")
             else:
                 expanded_call_args.append(a)
+
+        if len(expanded_call_args) > len(formal_args):
+            self._call_binding_error(call, f"Too many positional arguments for '{target_fn.name}': expected at most {len(formal_args)}, received {len(expanded_call_args)}")
 
         # 1. Positional arguments
         for i, a in enumerate(expanded_call_args):
@@ -806,11 +820,18 @@ class X64CodeGen:
         # 2. Keyword arguments
         if getattr(call, "keywords", None):
             for kw in call.keywords:
-                if kw.arg:
-                    for idx, f_arg in enumerate(formal_args):
-                        if f_arg.name == kw.arg:
-                            final_args[idx] = kw.value
-                            break
+                if kw.arg is None:
+                    self._call_binding_error(call, f"Native call to '{target_fn.name}' does not support **kwargs unpacking")
+                    continue
+                index = next((i for i, arg in enumerate(formal_args) if arg.name == kw.arg), None)
+                if index is None:
+                    self._call_binding_error(call, f"Unexpected keyword argument '{kw.arg}' for '{target_fn.name}'")
+                elif kw.arg in positional_only:
+                    self._call_binding_error(call, f"Positional-only parameter '{kw.arg}' of '{target_fn.name}' passed by keyword")
+                elif final_args[index] is not None:
+                    self._call_binding_error(call, f"Multiple values for argument '{kw.arg}' of '{target_fn.name}'")
+                else:
+                    final_args[index] = kw.value
 
         # 3. Fill in default values
         defaults = getattr(target_fn, "defaults", [])
@@ -822,6 +843,10 @@ class X64CodeGen:
                     d_idx = idx - num_no_defaults
                     if 0 <= d_idx < num_defaults:
                         final_args[idx] = defaults[d_idx]
+
+        missing = [arg.name for arg, value in zip(formal_args, final_args) if value is None]
+        if missing:
+            self._call_binding_error(call, f"Missing required arguments for '{target_fn.name}': {', '.join(missing)}")
 
         # Native float parameters hold IEEE-754 bits, whereas integer arguments
         # hold signed integer values. Convert after binding positional/keyword/

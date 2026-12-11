@@ -24,6 +24,7 @@ Warnings (`Wxxxx`) still allow compilation to succeed in default mode (emitting 
 | **`E3001`** | `error` | Codegen | Unresolved external symbol without a native implementation; rejected in every mode |
 | **`E3002`** | `error` | Codegen | Native `min/max` keyword arguments are unsupported; use runtime bundling |
 | **`E3003`** | `error` | Codegen | Module or class attribute has no native implementation |
+| **`E3004`** | `error` | Codegen | Invalid or unsupported binding of a known native function/method call |
 | **`E4001`** | `error` | Assembler | FASM assembly error (includes `.asm` file, line number, instruction, and hint) |
 | **`E4002`** | `error` | Assembler | FASM assembler binary missing or failed to execute |
 
@@ -140,6 +141,16 @@ An attribute such as `math.missing_value` or `Example.missing` reached codegen
 without a supported implementation. It is rejected with its source location;
 no zero-valued placeholder is produced. Use a supported API or runtime bundling.
 This diagnostic does not yet establish full validation of dynamic object attributes.
+
+### `E3004` — Invalid or unsupported argument binding
+
+Known native function and method calls reject missing, excess, duplicate,
+unknown keyword and positional-only-by-keyword arguments. Variadic and
+keyword-only signatures, dynamic `*iterable` and `**mapping` forwarding are
+explicitly rejected until their native binding is implemented. Literal tuple/list
+unpacking without nested stars is supported. This validation does not implement
+runtime TypeError propagation for arbitrary indirect calls or correct all
+argument-expression evaluation ordering and default-lifetime semantics.
 
 ---
 
