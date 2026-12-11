@@ -161,12 +161,29 @@ adapters use separate code paths and require their own semantic validation.
 
 ### `E3005` — Unsupported native exception semantics
 
-Native compilation rejects typed `except`/exception objects, `except*`, exception
-chaining, StopIteration payloads, try/finally without handlers, control transfers
-that leave a protected finally region, and try frames across generator suspension.
-These constructs previously could silently execute the wrong handler, skip cleanup,
-swallow an error or lose exception state. Use `bundle --include-runtime` when these
-Python semantics are needed.
+Native compilation rejects exception objects bound with `except ... as name`,
+unsupported/dynamic/shadowed exception classes, `except*`, exception chaining,
+exception constructor payloads, control transfers that leave a protected finally
+region, and try frames across generator suspension. These constructs previously
+could silently execute the wrong handler, skip cleanup, swallow an error or lose
+exception state. Use `bundle --include-runtime` when these semantics are needed.
+
+Known unshadowed builtin exception classes in the native tag table can be raised
+as a class or an empty constructor and matched by name or tuple. Dispatch selects
+the first matching handler, including the supported BaseException/Exception,
+ArithmeticError, LookupError and RuntimeError hierarchy. The table currently covers
+AssertionError, ZeroDivisionError, RuntimeError, StopIteration, TypeError, ValueError,
+LookupError, IndexError, KeyError, ArithmeticError, OverflowError, Exception,
+BaseException and NotImplementedError. This does not implement Python exception
+objects, payloads, user-defined exception subclasses or alias resolution.
+
+`finally` runs on normal completion and propagated errors from the body, handler
+or else block, including try/finally without except. An error in finally replaces
+the pending error. A bare raise in a local handler or during exceptional cleanup
+preserves its saved tag across intervening calls. Bare raise in a separate helper
+does not inherit the caller's active exception context yet. Return/break/continue
+leaving the protected body are still rejected; return from finally can suppress
+a pending error. Full cleanup and traceback semantics remain incomplete.
 
 Local bare `except:` handles the implemented same-function error paths. Stack
 snapshots discard unfinished expression/call temporaries on entering that handler.
@@ -186,7 +203,8 @@ and a short diagnostic on stderr on Windows x64. `/`, `//`, and `%` guard intege
 and floating positive/negative zero. Bare raise without a local handler also fails;
 StopIteration retains its existing exhaustion protocol only for `__next__`.
 At the executable boundary uncaught status becomes a terminal error without a
-Python traceback. Generated callers can catch implemented errors with bare except.
+Python traceback. Generated callers can catch implemented errors with supported
+typed handlers or bare except.
 Assertions use the shared truth-value path and evaluate their message expression
 only on failure; the terminal diagnostic reports the error kind, not the message
 value. The Linux/macOS syscall emission is not an execution validation on those OSes.

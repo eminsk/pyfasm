@@ -135,14 +135,15 @@ if __name__ == '__main__':
 
 
 @pytest.mark.parametrize('source', [
-    'try:\n    assert False\nexcept ValueError:\n    print(1)\nexcept:\n    print(2)\n',
-    'try:\n    assert False\nfinally:\n    print(1)\n',
+    'try:\n    assert False\nexcept dynamic_error_type:\n    print(1)\nexcept:\n    print(2)\n',
+    'try:\n    assert False\nexcept Exception as error:\n    print(error)\n',
     'try:\n    return 3\nexcept:\n    pass\nfinally:\n    print(1)\n',
     'try:\n    yield 1\nexcept:\n    pass\n',
     pytest.param('try:\n    pass\nexcept* ValueError:\n    pass\n',
                  marks=pytest.mark.skipif(sys.version_info < (3, 11), reason='except* needs Python 3.11')),
     'raise StopIteration(3)\n',
     'raise StopIteration from None\n',
+    'try:\n    raise ValueError\nexcept ((ValueError,),):\n    pass\n',
 ])
 @pytest.mark.parametrize('strict', [False, True])
 def test_unimplemented_exception_semantics_are_diagnosed(tmp_path, monkeypatch, source, strict):
@@ -185,7 +186,7 @@ if __name__ == '__main__':
 
 def test_imported_exception_error_location(tmp_path):
     library = tmp_path / 'library.py'
-    library.write_text('def helper():\n    try:\n        pass\n    except ValueError:\n        pass\n', encoding='utf-8')
+    library.write_text('def helper():\n    try:\n        pass\n    except dynamic_error_type:\n        pass\n', encoding='utf-8')
     entry = tmp_path / 'main.py'
     entry.write_text('from library import helper\ndef main():\n    helper()\n', encoding='utf-8')
     ok, report = PyFasmCompiler().check_file(str(entry))
