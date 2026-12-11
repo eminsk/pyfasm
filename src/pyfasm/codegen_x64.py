@@ -430,9 +430,14 @@ class X64CodeGen:
                    + [a.stack_offset for a in fn.args] + [0])
         nodes = [n for n in walk_local_scope(fn.ast_node) if isinstance(n, ast.Try)] if fn.ast_node else []
         self._exception_slots = {id(node): base + index * 16 + 8 for index, node in enumerate(nodes)}
-        self._exception_scratch_end = base + len(nodes) * 16
+        return_base = base + len(nodes) * 16
+        returns = [n for n in walk_local_scope(fn.ast_node) if isinstance(n, ast.Return)] if fn.ast_node else []
+        self._return_slots = {id(node): return_base + (index + 1) * 8 for index, node in enumerate(returns)}
+        self._exception_scratch_end = return_base + len(returns) * 8
         self.try_stack = []
         self._active_exception_slots = []
+        self._cleanup_stack = []
+        self.loop_stack = []
 
     def _builtin_exception_name(self, node: ast.AST) -> Optional[str]:
         if not isinstance(node, ast.Name) or node.id not in NATIVE_ERROR_TAGS:
@@ -467,18 +472,28 @@ class X64CodeGen:
         }
         return {NATIVE_ERROR_TAGS[item] for item in hierarchy.get(name, (name,))}
 
-    @staticmethod
-    def _exits_finally_region(node: ast.AST, loop_depth: int = 0) -> bool:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-            return False
-        if isinstance(node, ast.Return):
-            return True
-        if isinstance(node, (ast.Break, ast.Continue)):
-            return loop_depth == 0
-        if isinstance(node, (ast.For, ast.While)):
-            return (any(X64CodeGen._exits_finally_region(s, loop_depth + 1) for s in node.body)
-                    or any(X64CodeGen._exits_finally_region(s, loop_depth) for s in node.orelse))
-        return any(X64CodeGen._exits_finally_region(child, loop_depth) for child in ast.iter_child_nodes(node))
+    def _emit_control_cleanup(self, leaving_function: bool) -> None:
+        """Run crossed finally regions with their original lexical context.
+
+        Suspending each region prevents its cleanup from catching its own errors
+        or reentering itself on an overriding return/break/continue.
+        """
+        original = (self._cleanup_stack, self.try_stack, self._active_exception_slots, self.loop_stack)
+        cleanup, _, _, loops = original
+        try:
+            for index in reversed(range(len(cleanup))):
+                frame = cleanup[index]
+                if not leaving_function and len(frame['loops']) < len(loops):
+                    continue  # The target loop is contained inside this try.
+                self._cleanup_stack = cleanup[:index]
+                self.try_stack = frame['handlers'][:]
+                self._active_exception_slots = frame['active'][:]
+                self.loop_stack = frame['loops'][:]
+                self.emit(f"mov rsp, [rbp - {frame['snapshot']}]", "unwind before finally control transfer")
+                for statement in frame['body']:
+                    self._generate_statement(statement)
+        finally:
+            self._cleanup_stack, self.try_stack, self._active_exception_slots, self.loop_stack = original
 
     @property
     def features(self) -> Set[str]:
@@ -2794,6 +2809,11 @@ include 'functions.inc'
                 self._generate_expr(stmt.value)
             else:
                 self.emit("xor eax, eax", "return 0 / void")
+            if self._cleanup_stack:
+                slot = self._return_slots[id(stmt)]
+                self.emit(f"mov [rbp - {slot}], rax", "capture return value before cleanup")
+                self._emit_control_cleanup(leaving_function=True)
+                self.emit(f"mov rax, [rbp - {slot}]", "restore pending return value")
             self._emit_func_exit()
 
         elif isinstance(stmt, ast.Assign):
@@ -3678,10 +3698,12 @@ include 'functions.inc'
 
         elif isinstance(stmt, ast.Break):
             if self.loop_stack:
+                self._emit_control_cleanup(leaving_function=False)
                 self.emit(f"jmp {self.loop_stack[-1][1]}", "break")
 
         elif isinstance(stmt, ast.Continue):
             if self.loop_stack:
+                self._emit_control_cleanup(leaving_function=False)
                 self.emit(f"jmp {self.loop_stack[-1][0]}", "continue")
 
         elif isinstance(stmt, ast.Pass):
@@ -3697,10 +3719,6 @@ include 'functions.inc'
             for handler in stmt.handlers:
                 if handler.name:
                     self._exception_semantics_error(handler, "Native exception objects bound by 'except ... as name' are not implemented")
-            if stmt.finalbody:
-                for root in stmt.body + stmt.orelse + [s for h in stmt.handlers for s in h.body]:
-                    if self._exits_finally_region(root):
-                        self._exception_semantics_error(root, "Native control transfer through finally is not implemented")
             if any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in ast.walk(stmt)):
                 self._exception_semantics_error(stmt, "Native exception frames across generator suspension are not implemented")
             lbl_except = self.new_label("except")
@@ -3712,6 +3730,11 @@ include 'functions.inc'
             snapshot = self._exception_slots[id(stmt)]
             saved_error = snapshot + 8
             self.emit(f"mov [rbp - {snapshot}], rsp", "save stack at local try entry")
+            cleanup_frame = dict(body=stmt.finalbody, snapshot=snapshot,
+                                 handlers=self.try_stack[:], active=self._active_exception_slots[:],
+                                 loops=self.loop_stack[:])
+            if stmt.finalbody:
+                self._cleanup_stack.append(cleanup_frame)
             self.try_stack.append(lbl_except)
             for s in stmt.body:
                 self._generate_statement(s)
@@ -3752,6 +3775,8 @@ include 'functions.inc'
                 self.try_stack.pop()
                 self.emit(f"jmp {lbl_finally}")
 
+            if stmt.finalbody:
+                self._cleanup_stack.pop()
             self.emit_raw(f"{lbl_unhandled}:")
             self.emit(f"mov rsp, [rbp - {snapshot}]", "unwind handler or else temporaries")
             self.emit(f"mov [rbp - {saved_error}], edx", "preserve pending exception through cleanup")
