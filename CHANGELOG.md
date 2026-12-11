@@ -8,11 +8,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ## [Unreleased]
 
 ### Fixed
+- Convert integer and boolean arguments to the native float parameter representation after binding positional, keyword and default arguments, including method and stack arguments.
+- Identify CPython runtime bundles explicitly in CLI success output.
 - Preserve defining-module source paths for native `__file__` loads and string type propagation, while retaining explicit local/global bindings.
 - Escape Python function names that collide with FASM procedure macros (`local`, `proc`, `endp`, `endproc`).
 - Identify unsupported binary standard-library modules without importing them; classify them as unsupported dependencies rather than missing imports.
 
 ### Validation
+- Audit unchanged 2048 and Tetris sources: 17 and 18 headless scenarios respectively, repeated inside isolated runtime EXEs. Compare original color/math functions with native FASM output; see `docs/VALIDATION_2048_RU.md` and `docs/VALIDATION_TETRIS_RU.md`.
 - Add a repeatable Neon Snake audit against unchanged game source, covering ten state/render scenarios, sound generation, score persistence and CPython/native interpolation comparisons. Runtime EXE checks verify bundled Python/Pygame provenance and source integrity. Full native game compilation remains unsupported; see `docs/VALIDATION_SNAKE_RU.md`.
 
 ## [2.4.0] - 2026-12-11
