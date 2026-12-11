@@ -9073,6 +9073,24 @@ include 'functions.inc'
             self.emit("add rsp, 32")
             return
 
+        # List fields and other list-valued expressions need the same append
+        # implementation as named locals. Evaluate the receiver before the item.
+        if (attr_name == "append" and len(call.args) == 1
+                and isinstance(call.func, ast.Attribute)
+                and self._infer_expr_type(call.func.value).is_list()):
+            self._generate_expr(call.func.value)
+            self.emit("sub rsp, 16", "preserve list receiver")
+            self.emit("mov [rsp], rax")
+            self._generate_expr(call.args[0])
+            element_type = getattr(self._infer_expr_type(call.func.value), "element_type", None)
+            self._emit_float_store_coerce(call.args[0], element_type)
+            self.emit("mov rdx, rax", "item to append")
+            self.emit("mov rcx, [rsp]", "captured list receiver")
+            self.emit("call _pyfasm_list_append")
+            self.emit("add rsp, 16")
+            self.emit("xor eax, eax", "append() returns None")
+            return
+
         # List append / set add / set-dict remove & discard on a named container
         if attr_name in ("append", "add", "remove", "discard") and call.args and prefix and self.current_func:
             container_ref = self._named_container_operand(prefix)
@@ -12846,6 +12864,7 @@ include 'functions.inc'
                     d_idx = idx - num_no_defaults
                     if 0 <= d_idx < num_defaults:
                         d_val = defaults[d_idx]
+                        d_val = getattr(d_val, "_pyfasm_default_expression", d_val)
                         if (isinstance(d_val, ast.Attribute) and d_val.attr == "gcd") or (isinstance(d_val, ast.Name) and d_val.id in ("gcd", "math_gcd")):
                             is_gcd_call = True
                     break
