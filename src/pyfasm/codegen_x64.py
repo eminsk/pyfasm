@@ -312,6 +312,22 @@ class X64CodeGen:
             end_col = (end_col0 + 1) if (isinstance(end_col0, int) and end_ln == ln) else None
             self.unresolved_locations[sym] = (src_file, ln, col, end_col)
 
+    def _unsupported_attribute(self, node: ast.Attribute) -> None:
+        """Reject an attribute for which no native implementation was emitted."""
+        src_file = getattr(self.current_func, "source_file", None) if self.current_func else None
+        ln = getattr(node, "lineno", None)
+        col = getattr(node, "col_offset", None)
+        end_col = getattr(node, "end_col_offset", None)
+        self.diagnostics.append(CompilerDiagnostic(
+            severity="error", code="E3003",
+            message=f"Attribute '{ast.unparse(node)}' has no native implementation",
+            file_path=src_file, lineno=ln,
+            col_offset=col + 1 if col is not None else None,
+            end_col_offset=end_col + 1 if end_col is not None and getattr(node, "end_lineno", ln) == ln else None,
+            source_line=extract_source_line(src_file, ln, getattr(self.module, "source_files", None)),
+            hint="Use a supported API or bundle the project with `--include-runtime` to use the original Python implementation.",
+        ))
+
     @property
     def features(self) -> Set[str]:
         feats = set()
@@ -2066,11 +2082,11 @@ class X64CodeGen:
         self._emit_vcall_trampolines()
         self.emit_raw("_pyfasm_funcs_end:")
 
-        # Fallback stubs for unresolved external Python symbols
+        # Unresolved symbols must never become successful zero-returning stubs.
         if self.unresolved_symbols:
             self.emit_raw("")
             self.emit_raw("; ============================================================")
-            self.emit_raw("; Unresolved External Python Symbols / Fallback Stubs")
+            self.emit_raw("; Unresolved External Python Symbols")
             self.emit_raw("; ============================================================")
             for sym in sorted(self.unresolved_symbols):
                 if sym in ("bisect", "bisect_right", "bisect_left", "zip", "enumerate", "heappush", "heappop", "heapify", "heapreplace", "sorted", "sort", "list_sort", "matmul", "nanogemm_matmul", "nanogemm_simd_isa", "get_simd_isa", "zeros", "ones", "gcd", "lcm", "isqrt", "factorial", "chain", "accumulate", "reduce", "set", "count", "math_gcd", "eval", "_pyfasm_closure_new", "_pyfasm_closure_get", "_pyfasm_cell_new", "_pyfasm_cell_get", "_pyfasm_cell_set", "StopIteration"):
@@ -2080,34 +2096,30 @@ class X64CodeGen:
                 if sym == "str":
                     self.emit("jmp _pyfasm_int_to_str")
                 else:
-                    if sym not in BUILTIN_EXCEPTIONS_AND_SYMBOLS and sym not in getattr(self.module, "imports", []) and sym not in getattr(self.module, "imported_modules", {}):
-                        loc = self.unresolved_locations.get(sym, (None, None, None, None))
-                        src_file, ln, col, end_col = loc
-                        src_line = extract_source_line(
-                            src_file, ln, getattr(self.module, "source_files", None)
+                    loc = self.unresolved_locations.get(sym, (None, None, None, None))
+                    src_file, ln, col, end_col = loc
+                    src_line = extract_source_line(
+                        src_file, ln, getattr(self.module, "source_files", None)
+                    )
+                    self.diagnostics.append(
+                        CompilerDiagnostic(
+                            severity="error",
+                            code="E3001",
+                            message=f"Unresolved external symbol '{sym}' has no native implementation",
+                            file_path=src_file,
+                            lineno=ln,
+                            col_offset=col,
+                            end_col_offset=end_col,
+                            source_line=src_line,
+                            hint=(
+                                f"Define '{sym}', import a supported implementation, or use "
+                                "`bundle --include-runtime` for the original Python libraries."
+                            ),
                         )
-                        self.diagnostics.append(
-                            CompilerDiagnostic(
-                                severity="warning",
-                                code="W3001",
-                                message=f"Unresolved external symbol '{sym}' (emitted fallback stub returning 0)",
-                                file_path=src_file,
-                                lineno=ln,
-                                col_offset=col,
-                                end_col_offset=end_col,
-                                source_line=src_line,
-                                hint=(
-                                    f"Define '{sym}', import its pure-Python module, or compile "
-                                    "with `--strict` to treat unresolved symbols as errors."
-                                ),
-                            )
-                        )
-                    self.emit("push rbp")
-                    self.emit("mov rbp, rsp")
-                    self.emit("xor eax, eax", f"fallback stub for external symbol '{sym}'")
-                    self.emit("mov rsp, rbp")
-                    self.emit("pop rbp")
-                    self.emit("ret")
+                    )
+                    # Error-bearing codegen output is never assembled by the public
+                    # compiler API. Keep a trap for direct codegen consumers too.
+                    self.emit("ud2", f"unimplemented external symbol '{sym}'")
                 self.emit_raw("")
 
         funcs_code = "\n".join(self.lines)
@@ -4974,7 +4986,8 @@ include 'functions.inc'
                     ):
                         self._emit_float_bits("rax", math_consts[expr.attr])
                         return
-                    self.emit("xor eax, eax", f"safe fallback for module/class attribute {expr.attr}")
+                    self._unsupported_attribute(expr)
+                    self.emit("ud2", f"unimplemented attribute {expr.attr}")
             else:
                 if expr.attr == "size" and not (
                     self.resolve_instance_class(expr.value)

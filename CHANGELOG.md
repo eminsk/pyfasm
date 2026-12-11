@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ## [Unreleased]
 
 ### Fixed
+- Reject unresolved native symbols with E3001 in default and strict modes; reject unimplemented module/class attributes with E3003 instead of emitting zero-returning placeholders.
+- Synchronize packaged README copies with the repository documentation.
 - Convert integer and boolean arguments to the native float parameter representation after binding positional, keyword and default arguments, including method and stack arguments.
 - Identify CPython runtime bundles explicitly in CLI success output.
 - Preserve defining-module source paths for native `__file__` loads and string type propagation, while retaining explicit local/global bindings.

@@ -30,7 +30,7 @@ pyfasm64 compile <source> [OPTIONS]
 | `--no-asm` | `False` | Do not keep the intermediate `asm/` directory |
 | `--export-fasm`, `-f` | `None` | Export self-contained compilable FASM folder with build scripts (default folder name: `FASM`) |
 | `--icon` | `None` | Path to `.ico` file for Win64/DLL `.rsrc` icon embedding (auto-detects `<project_dir>/icon.ico` if present) |
-| `--strict` | `False` | Promote warnings (`W2004`, `W2005`, `W2006`, `W3001`) to hard errors |
+| `--strict` | `False` | Promote warnings (`W2004`, `W2005`, `W2006`) to hard errors; unresolved symbols (`E3001`) already fail in default mode |
 
 ### `check` — Validate compatibility and diagnostics without assembling
 

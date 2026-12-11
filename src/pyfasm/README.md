@@ -5,6 +5,7 @@ For original installed GUI/scientific libraries on Windows x64, use
 This optional backend embeds CPython and installed packages behind a FASM launcher.
 Native `compile` supports a subset of Python and library APIs.
 See [runtime packaging and limitations](docs/RUNTIME.md).
+Development tasks and acceptance criteria: [compatibility roadmap (Russian)](docs/ROADMAP_RU.md).
 
 > 🌐 **Language / Язык:** **English** | [🇷🇺 Русский (Russian Documentation)](https://github.com/eminsk/pyfasm/blob/main/README_RU.md)
 
@@ -137,7 +138,7 @@ pyfasm64 compile <source> [OPTIONS]
 | `--verbose` | `-v` | `False` | Verbose compilation diagnostics |
 | `--run` | | `False` | Execute binary immediately upon compilation |
 | `--icon` | | `None` | Path to `.ico` for Windows PE `.rsrc` icon embedding |
-| `--strict` | | `False` | Promote compiler warnings (`W2004`–`W3001`) to hard errors |
+| `--strict` | | `False` | Promote compiler warnings to errors; unresolved symbols already fail without this flag |
 | `--export-fasm` | `-f` | `None` | Export self-contained FASM project with build scripts |
 | `--no-asm` | | `False` | Clean intermediate assembly files after build |
 

@@ -138,7 +138,7 @@ pyfasm64 compile <source> [OPTIONS]
 | `--verbose` | `-v` | `False` | Verbose compilation diagnostics |
 | `--run` | | `False` | Execute binary immediately upon compilation |
 | `--icon` | | `None` | Path to `.ico` for Windows PE `.rsrc` icon embedding |
-| `--strict` | | `False` | Promote compiler warnings (`W2004`–`W3001`) to hard errors |
+| `--strict` | | `False` | Promote compiler warnings to errors; unresolved symbols already fail without this flag |
 | `--export-fasm` | `-f` | `None` | Export self-contained FASM project with build scripts |
 | `--no-asm` | | `False` | Clean intermediate assembly files after build |
 

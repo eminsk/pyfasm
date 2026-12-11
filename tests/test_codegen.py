@@ -82,7 +82,8 @@ def main() -> int:
     assert success is True, f"Compilation with reserved keywords failed: {log}"
 
 
-def test_codegen_emits_fallback_stubs_for_unresolved_symbols(tmp_path: Path):
+def test_codegen_rejects_unresolved_symbols_before_assembly(tmp_path: Path):
+    from pyfasm import PyFasmCompileError
     source = """
 def main() -> int:
     p = Path('myfile.txt')
@@ -90,17 +91,15 @@ def main() -> int:
     return 0
 """
     compiler = PyFasmCompiler()
-    asm = compiler.compile_source_to_asm(source, target="win64")
+    with pytest.raises(PyFasmCompileError, match="E3001"):
+        compiler.compile_source_to_asm(source, target="win64")
 
-    assert "call Path" in asm
-    assert "Path:" in asm
-    assert "fallback stub for external symbol 'Path'" in asm
-
-    # Verify that FASM compiles the code with unresolved symbol stubs without error
     src_file = tmp_path / "stub_app.py"
     src_file.write_text(source, encoding="utf-8")
     success, bin_path, log = compiler.compile_file(str(src_file), target="win64")
-    assert success is True, f"Compilation with external symbol stub failed: {log}"
+    assert success is False
+    assert "error[E3001]" in log
+    assert not (tmp_path / "stub_app.exe").exists()
 
 
 def test_codegen_handles_numeric_prefix_and_invalid_symbols(tmp_path: Path):

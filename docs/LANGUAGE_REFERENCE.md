@@ -80,7 +80,8 @@ Running `pyfasm64 check` or `pyfasm64 compile` flags these immediately instead o
   * `W2004`: `with <expr>:` where `<expr>` is neither `open(...)` nor a class instance defining `__enter__`/`__exit__`
   * `W2005`: Imports of known unsupported/binary C-extension packages
   * `W2006`: Unsupported magic methods on classes (`__getattr__`, `__hash__`, `__del__`, etc.)
-  * `W3001`: Unresolved external function or symbol calls (default mode emits a `xor eax, eax` stub for compatibility; `--strict` rejects them cleanly)
+  * `E3001`: Unresolved external symbols are rejected in both default and strict modes.
+  * `E3003`: Module/class attributes without a native implementation are rejected instead of replaced with zero.
 
 ---
 

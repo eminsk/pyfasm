@@ -21,8 +21,9 @@ Warnings (`Wxxxx`) still allow compilation to succeed in default mode (emitting 
 | **`W2005`** / **`E2005`** | `warning` (strict -> `error`) | Import Check | Unsupported external or binary C-extension module import (`pandas`, `asyncio`, `torch`, etc.) |
 | **`W2006`** / **`E2006`** | `warning` (strict -> `error`) | Import Check | Import cannot be resolved in the selected project environment |
 | **`W2006`** / **`E2006`** | `warning` (strict -> `error`) | OOP Check | Class defines a magic method not wired for automatic dispatch (`__getattr__`, `__hash__`, `__del__`, etc.) |
-| **`W3001`** / **`E3001`** | `warning` (strict -> `error`) | Codegen | Unresolved external symbol (fallback stub returning `0` emitted) |
+| **`E3001`** | `error` | Codegen | Unresolved external symbol without a native implementation; rejected in every mode |
 | **`E3002`** | `error` | Codegen | Native `min/max` keyword arguments are unsupported; use runtime bundling |
+| **`E3003`** | `error` | Codegen | Module or class attribute has no native implementation |
 | **`E4001`** | `error` | Assembler | FASM assembly error (includes `.asm` file, line number, instruction, and hint) |
 | **`E4002`** | `error` | Assembler | FASM assembler binary missing or failed to execute |
 
@@ -117,18 +118,28 @@ Dunders such as `__getattr__`, `__getattribute__`, `__setattr__`, `__delattr__`,
 
 ---
 
-### `W3001` (`E3001` with `--strict`) — Unresolved external symbol
+### `E3001` — Unresolved external symbol
 
 ```text
-warning[W3001]: Unresolved external symbol 'missing_helper' (emitted fallback stub returning 0)
+error[E3001]: Unresolved external symbol 'missing_helper' has no native implementation
  --> app.py:6:12
   |
 6 |     return missing_helper(x)
   |            ^^^^^^^^^^^^^^^^^
-  = hint: Define 'missing_helper', import its pure-Python module, or compile with `--strict` to treat unresolved symbols as errors.
+  = hint: Define 'missing_helper', import a supported implementation, or use `bundle --include-runtime` for the original Python libraries.
 ```
 
-In default mode, PyFASM64 emits a safe `xor eax, eax` stub so compilation completes (for instance when external adapter names are referenced). Enable `--strict` in CI/production builds to catch typos and missing imports immediately.
+Both default and strict modes reject this operation before assembly. Earlier
+versions emitted a zero-returning stub and W3001 in default mode. This could
+silently change application results. Merely importing a symbol or recognizing
+its module name does not provide a native implementation.
+
+### `E3003` — Unsupported module or class attribute
+
+An attribute such as `math.missing_value` or `Example.missing` reached codegen
+without a supported implementation. It is rejected with its source location;
+no zero-valued placeholder is produced. Use a supported API or runtime bundling.
+This diagnostic does not yet establish full validation of dynamic object attributes.
 
 ---
 
