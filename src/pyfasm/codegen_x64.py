@@ -340,6 +340,79 @@ class X64CodeGen:
             hint="Correct the function call or use `bundle --include-runtime` for unsupported argument binding.",
         ))
 
+    def _exception_semantics_error(self, node: ast.AST, message: str) -> None:
+        src_file = getattr(self.current_func, "source_file", None)
+        ln = getattr(node, "lineno", None)
+        col = getattr(node, "col_offset", None)
+        self.diagnostics.append(CompilerDiagnostic(
+            severity="error", code="E3005", message=message,
+            file_path=src_file, lineno=ln,
+            col_offset=col + 1 if col is not None else None,
+            source_line=extract_source_line(src_file, ln, getattr(self.module, "source_files", None)),
+            hint="Use `bundle --include-runtime` for Python exception propagation and typed handlers.",
+        ))
+
+    def _emit_runtime_failure(self, kind: str) -> None:
+        """Fail visibly instead of returning a successful-looking zero value.
+
+        This is a terminal native error, not Python exception propagation.
+        Align independently of any unfinished expression/call argument staging.
+        """
+        label = self.get_or_create_string(f"PyFASM native runtime error: {kind}\n")
+        length = len(f"PyFASM native runtime error: {kind}\n".encode("utf-8"))
+        self.emit("and rsp, -16")
+        self.emit("sub rsp, 64", "terminal error call frame")
+        if self.target in ("win64", "dll"):
+            self.emit("mov ecx, -12", "STD_ERROR_HANDLE")
+            self.emit("call [GetStdHandle]")
+            self.emit("mov rcx, rax")
+            self.emit(f"lea rdx, [{label}]")
+            self.emit(f"mov r8d, {length}")
+            self.emit("lea r9, [rsp + 48]", "bytes written")
+            self.emit("mov qword [rsp + 32], 0")
+            self.emit("call [WriteFile]")
+            self.emit("mov ecx, 1")
+            self.emit("call [ExitProcess]")
+        elif self.target in ("linux", "macos", "apple"):
+            self.emit("mov edi, 2", "stderr")
+            self.emit(f"lea rsi, [{label}]")
+            self.emit(f"mov edx, {length}")
+            self.emit(f"mov eax, {1 if self.target == 'linux' else '0x2000004'}")
+            self.emit("syscall")
+            self.emit("mov edi, 1")
+            self.emit(f"mov eax, {60 if self.target == 'linux' else '0x2000001'}")
+            self.emit("syscall")
+        self.emit("ud2", "terminal error must never resume")
+
+    def _emit_exception_transfer(self, kind: str) -> None:
+        if self.try_stack:
+            self.emit("mov rax, 1", kind)
+            self.emit(f"jmp {self.try_stack[-1]}")
+        else:
+            self._emit_runtime_failure(kind)
+
+    def _prepare_exception_slots(self, fn: FunctionSymbol) -> None:
+        """Reserve per-invocation RBP slots for local exception stack snapshots."""
+        base = max([v.stack_offset for v in fn.local_vars.values()]
+                   + [a.stack_offset for a in fn.args] + [0])
+        nodes = [n for n in walk_local_scope(fn.ast_node) if isinstance(n, ast.Try)] if fn.ast_node else []
+        self._exception_slots = {id(node): base + (index + 1) * 8 for index, node in enumerate(nodes)}
+        self._exception_scratch_end = base + len(nodes) * 8
+        self.try_stack = []
+
+    @staticmethod
+    def _exits_finally_region(node: ast.AST, loop_depth: int = 0) -> bool:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            return False
+        if isinstance(node, ast.Return):
+            return True
+        if isinstance(node, (ast.Break, ast.Continue)):
+            return loop_depth == 0
+        if isinstance(node, (ast.For, ast.While)):
+            return (any(X64CodeGen._exits_finally_region(s, loop_depth + 1) for s in node.body)
+                    or any(X64CodeGen._exits_finally_region(s, loop_depth) for s in node.orelse))
+        return any(X64CodeGen._exits_finally_region(child, loop_depth) for child in ast.iter_child_nodes(node))
+
     @property
     def features(self) -> Set[str]:
         feats = set()
@@ -1187,10 +1260,16 @@ class X64CodeGen:
                     is_str = True
 
         self._generate_expr(expr)
-        self.emit("test rax, rax")
+        if vt.is_float():
+            self.emit("mov r11, rax")
+            self.emit("shl r11, 1", "both signed floating zeros are false")
+            self.emit("test r11, r11")
+        else:
+            self.emit("test rax, rax")
         self.emit(f"jz {lbl_false}")
         if is_seq:
-            self.emit("cmp qword [rax], 0", "check empty container")
+            size_offset = 8 if vt.is_dict() or vt.is_set() else 0
+            self.emit(f"cmp qword [rax + {size_offset}], 0", "check container length, not capacity")
             self.emit(f"jz {lbl_false}")
         elif is_str:
             self.emit("cmp byte [rax], 0", "check empty string")
@@ -2360,6 +2439,7 @@ include 'functions.inc'
         self.emit(f"mov rax, [rbp - {self_slot}]", "return instance self pointer")
 
     def _generate_function(self, fn: FunctionSymbol, aliases: Optional[List[str]] = None) -> None:
+        self._prepare_exception_slots(fn)
         if getattr(fn, "is_generator", False):
             self._generate_generator_function(fn, aliases)
             return
@@ -2434,7 +2514,7 @@ include 'functions.inc'
             [v.stack_offset for v in fn.local_vars.values()]
             + [a.stack_offset for a in fn.args]
             + ([max(40, (len(fn.args) + 1) * 8)] if fn.name in self.module.classes else [])
-            + [0]
+            + [self._exception_scratch_end]
         )
         save_base = ((used_local_end + 7) // 8) * 8
         save_offsets = [(reg, save_base + (i + 1) * 8) for i, reg in enumerate(used_callee)]
@@ -2535,7 +2615,7 @@ include 'functions.inc'
         self.emit("push r14")
         self.emit("push r15")
         self.emit("mov rbp, rsp")
-        self.emit(f"sub rsp, {fn.stack_size + 32}")
+        self.emit(f"sub rsp, {max(fn.stack_size, self._exception_scratch_end) + 32}")
         self.emit("and rsp, -16")
         self.emit("mov r15, rcx", "save generator object ptr in R15")
 
@@ -3512,12 +3592,28 @@ include 'functions.inc'
         elif isinstance(stmt, ast.With):
             self._emit_with_items(list(stmt.items), list(stmt.body))
 
+        elif isinstance(stmt, getattr(ast, "TryStar", ())):
+            self._exception_semantics_error(stmt, "Native exception groups and except* handlers are not implemented")
+
         elif isinstance(stmt, ast.Try):
+            if not stmt.handlers:
+                self._exception_semantics_error(stmt, "Native exception propagation through try/finally without a handler is not implemented")
+            for handler in stmt.handlers:
+                if handler.type is not None or handler.name:
+                    self._exception_semantics_error(handler, "Native typed exception handlers and exception objects are not implemented")
+            if stmt.finalbody:
+                for root in stmt.body + stmt.orelse + [s for h in stmt.handlers for s in h.body]:
+                    if self._exits_finally_region(root):
+                        self._exception_semantics_error(root, "Native control transfer through finally is not implemented")
+            if any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in ast.walk(stmt)):
+                self._exception_semantics_error(stmt, "Native exception frames across generator suspension are not implemented")
             lbl_except = self.new_label("except")
             lbl_orelse = self.new_label("try_orelse")
             lbl_finally = self.new_label("try_finally")
             lbl_end = self.new_label("try_end")
 
+            snapshot = self._exception_slots[id(stmt)]
+            self.emit(f"mov [rbp - {snapshot}], rsp", "save stack at local try entry")
             self.try_stack.append(lbl_except)
             for s in stmt.body:
                 self._generate_statement(s)
@@ -3529,6 +3625,7 @@ include 'functions.inc'
                 self.emit(f"jmp {lbl_finally}")
 
             self.emit_raw(f"{lbl_except}:")
+            self.emit(f"mov rsp, [rbp - {snapshot}]", "discard unfinished expression temporaries")
             for handler in stmt.handlers:
                 if handler.name and self.current_func:
                     var = self.current_func.local_vars.get(handler.name)
@@ -3551,24 +3648,26 @@ include 'functions.inc'
             self.emit_raw(f"{lbl_end}:")
 
         elif isinstance(stmt, ast.Raise):
+            if stmt.cause is not None:
+                self._exception_semantics_error(stmt, "Native exception chaining is not implemented")
             is_stop_iter = False
             if isinstance(stmt.exc, ast.Name) and stmt.exc.id == "StopIteration":
                 is_stop_iter = True
             elif isinstance(stmt.exc, ast.Call) and isinstance(stmt.exc.func, ast.Name) and stmt.exc.func.id == "StopIteration":
                 is_stop_iter = True
+                if stmt.exc.args or stmt.exc.keywords:
+                    self._exception_semantics_error(stmt, "Native StopIteration payloads are not implemented")
 
             if is_stop_iter:
-                self.emit("mov qword [_pyfasm_stop_iter], 1", "signal StopIteration")
                 self.emit("mov rax, 1")
                 if self.try_stack:
                     self.emit(f"jmp {self.try_stack[-1]}", "jump to active except handler")
-                elif self.current_func:
+                elif self.current_func and getattr(self.current_func.ast_node, "name", None) == "__next__":
+                    self.emit("mov qword [_pyfasm_stop_iter], 1", "signal iterator exhaustion")
                     self.emit("xor eax, eax", "return from __next__ on StopIteration")
                     self._emit_func_exit()
                 else:
-                    self.emit("xor ecx, ecx")
-                    self.emit("sub rsp, 40")
-                    self.emit("call [ExitProcess]")
+                    self._emit_runtime_failure("StopIteration")
             else:
                 if stmt.exc:
                     self._generate_expr(stmt.exc)
@@ -3577,30 +3676,21 @@ include 'functions.inc'
                 if self.try_stack:
                     self.emit(f"jmp {self.try_stack[-1]}", "jump to active except handler")
                 else:
-                    if self.current_func:
-                        self.emit("xor eax, eax", "unhandled raise in function returns 0")
-                        self._emit_func_exit()
-                    else:
-                        self.emit("mov ecx, eax")
-                        self.emit("sub rsp, 40")
-                        self.emit("call [ExitProcess]")
+                    self._emit_runtime_failure("RuntimeError" if stmt.exc is None else "unhandled raise")
 
         elif isinstance(stmt, ast.Assert):
             lbl_ok = self.new_label("assert_ok")
-            self._generate_expr(stmt.test)
-            self.emit("test rax, rax")
-            self.emit(f"jnz {lbl_ok}")
+            lbl_failed = self.new_label("assert_failed")
+            self._emit_truthy_check(stmt.test, lbl_failed)
+            self.emit(f"jmp {lbl_ok}")
+            self.emit_raw(f"{lbl_failed}:")
+            if stmt.msg is not None:
+                self._generate_expr(stmt.msg)
             if self.try_stack:
                 self.emit("mov rax, 1", "AssertionError")
                 self.emit(f"jmp {self.try_stack[-1]}")
             else:
-                if self.current_func and self.current_func.name != "main":
-                    self.emit("xor eax, eax", "assertion failure in function returns 0")
-                    self._emit_func_exit()
-                else:
-                    self.emit("mov ecx, 1", "AssertionError exit code 1")
-                    self.emit("sub rsp, 40")
-                    self.emit("call [ExitProcess]")
+                self._emit_runtime_failure("AssertionError")
             self.emit_raw(f"{lbl_ok}:")
 
         elif isinstance(stmt, ast.Delete):
@@ -6583,6 +6673,13 @@ include 'functions.inc'
         """Compute RAX <op> R11 as doubles (integer operands are converted) and leave the result bits in RAX."""
         self.emit("movq xmm0, rax" if left_is_float else "cvtsi2sd xmm0, rax")
         self.emit("movq xmm1, r11" if right_is_float else "cvtsi2sd xmm1, r11")
+        if isinstance(op, (ast.Div, ast.FloorDiv, ast.Mod)):
+            nonzero = self.new_label("float_divisor_nonzero")
+            self.emit("movq r10, xmm1")
+            self.emit("shl r10, 1", "reject positive and negative zero divisors")
+            self.emit(f"jnz {nonzero}")
+            self._emit_exception_transfer("ZeroDivisionError")
+            self.emit_raw(f"{nonzero}:")
         if isinstance(op, ast.Add):
             self.emit("addsd xmm0, xmm1")
         elif isinstance(op, ast.Sub):
@@ -6653,12 +6750,7 @@ include 'functions.inc'
             lbl_div_end = self.new_label("div_end")
             self.emit("test r11, r11")
             self.emit(f"jnz {lbl_div_ok}")
-            if self.try_stack:
-                self.emit("mov rax, 1", "ZeroDivisionError")
-                self.emit(f"jmp {self.try_stack[-1]}")
-            else:
-                self.emit("xor eax, eax")
-                self.emit(f"jmp {lbl_div_end}")
+            self._emit_exception_transfer("ZeroDivisionError")
             self.emit_raw(f"{lbl_div_ok}:")
             self.emit("cqo")
             self.emit("idiv r11")
@@ -6675,12 +6767,7 @@ include 'functions.inc'
             lbl_mod_end = self.new_label("mod_end")
             self.emit("test r11, r11")
             self.emit(f"jnz {lbl_mod_ok}")
-            if self.try_stack:
-                self.emit("mov rax, 1", "ZeroDivisionError")
-                self.emit(f"jmp {self.try_stack[-1]}")
-            else:
-                self.emit("xor eax, eax")
-                self.emit(f"jmp {lbl_mod_end}")
+            self._emit_exception_transfer("ZeroDivisionError")
             self.emit_raw(f"{lbl_mod_ok}:")
             self.emit("cqo")
             self.emit("idiv r11")

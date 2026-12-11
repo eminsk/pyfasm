@@ -33,9 +33,10 @@ def main() -> int:
     assert out_exe.exists()
 
     res = subprocess.run([str(out_exe)], capture_output=True, text=True)
-    assert res.returncode == 0
-    assert "Safe div result: 0" in res.stdout
-    assert "Safe mod result: 0" in res.stdout
+    # Historical zero-valued fallbacks hid Python errors. Fail explicitly.
+    assert res.returncode == 1
+    assert res.stdout == ''
+    assert 'ZeroDivisionError' in res.stderr
 
 
 def test_float_arithmetic_and_comparisons(tmp_path: Path):
