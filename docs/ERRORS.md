@@ -150,7 +150,19 @@ keyword-only signatures, dynamic `*iterable` and `**mapping` forwarding are
 explicitly rejected until their native binding is implemented. Literal tuple/list
 unpacking without nested stars is supported. This validation does not implement
 runtime TypeError propagation for arbitrary indirect calls or correct all
-argument-expression evaluation ordering and default-lifetime semantics.
+default-lifetime semantics. Native user calls stage explicit arguments in Python
+evaluation order before placing them in ABI parameter order. Builtin/library
+adapters use separate code paths and require their own semantic validation.
+
+## Build-time and runtime errors
+
+Syntax errors, unresolved native symbols, unsupported operations and statically
+invalid known calls can be diagnosed during compilation. A clean check does not
+prove that all execution paths are correct. File availability, input-dependent
+indices, network failures and dynamic values may only fail during execution.
+Native exception behavior is still incomplete; use the CPython runtime backend
+when original Python exception semantics are required. Runtime packaging retains
+CPython exceptions but does not statically validate every possible execution path.
 
 ---
 
