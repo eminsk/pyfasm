@@ -13065,30 +13065,64 @@ include 'functions.inc'
                 if is_super_call:
                     args_to_pass = [ast.Name(id="self", ctx=ast.Load())] + list(call.args)
 
-        # Evaluate arguments and push them in reverse order
+        # Capture the callable before evaluating arguments. An argument can
+        # reassign a global/local holding an indirect callable.
         is_indirect = False
-        indirect_local_var = None
-        is_indirect_global = False
 
         if is_callable_inst:
             is_indirect = False
         elif isinstance(call.func, ast.Name):
             if self.current_func and call.func.id in self.current_func.local_vars:
                 is_indirect = True
-                indirect_local_var = self.current_func.local_vars[call.func.id]
             elif (self.current_func and hasattr(self.current_func, "global_names") and call.func.id in self.current_func.global_names) or (call.func.id in self.module.global_vars):
                 is_indirect = True
-                is_indirect_global = True
         elif func_name not in self.module.functions:
             is_indirect = True
 
-        needs_stack_callee = is_indirect and (indirect_local_var is None) and (not is_indirect_global)
+        needs_stack_callee = is_indirect
         if needs_stack_callee:
             self._generate_expr(call.func)
-            self.emit("push rax", "save indirect function pointer")
+            self.emit("sub rsp, 16", "aligned storage for captured callable")
+            self.emit("mov [rsp], rax", "save indirect function pointer")
 
-        for arg in reversed(args_to_pass):
-            self._generate_expr(arg)
+        # Binding arranges parameters in ABI order, but Python evaluates the
+        # receiver, positional expressions and keyword expressions in source
+        # order. Stage values separately so ABI placement cannot reorder effects.
+        source_args = []
+        for argument in call.args:
+            if isinstance(argument, ast.Starred) and isinstance(argument.value, (ast.Tuple, ast.List)):
+                source_args.extend(argument.value.elts)
+            else:
+                source_args.append(argument)
+        source_args.extend(keyword.value for keyword in call.keywords)
+        source_order = {id(argument): index for index, argument in enumerate(source_args)}
+
+        def evaluation_order(item):
+            index, argument = item
+            original = argument
+            # _prepare_call_args may wrap an integer argument for the float ABI.
+            if (id(original) not in source_order and isinstance(original, ast.Call)
+                    and isinstance(original.func, ast.Name) and original.func.id == 'float'
+                    and len(original.args) == 1):
+                original = original.args[0]
+            if id(original) in source_order:
+                return (1, source_order[id(original)])
+            if index == 0 and (is_bound_method or is_callable_inst or is_super_call):
+                return (0, 0)
+            return (2, index)
+
+        argument_storage = ((len(args_to_pass) * 8 + 15) // 16) * 16
+        if argument_storage:
+            self.emit(f"sub rsp, {argument_storage}", "stage call arguments in Python evaluation order")
+        for index, argument in sorted(enumerate(args_to_pass), key=evaluation_order):
+            self._generate_expr(argument)
+            self.emit(f"mov [rsp + {index * 8}], rax", "save evaluated argument")
+        stack_argument_count = max(0, len(args_to_pass) - 4)
+        outgoing_padding = 8 if stack_argument_count % 2 else 0
+        if outgoing_padding:
+            self.emit("sub rsp, 8", "align outgoing stack arguments")
+        for pushed, index in enumerate(reversed(range(len(args_to_pass)))):
+            self.emit(f"mov rax, [rsp + {outgoing_padding + index * 8 + pushed * 8}]")
             self.emit("push rax")
 
         # Pop into register parameters
@@ -13098,15 +13132,10 @@ include 'functions.inc'
             self.emit(f"pop {arg_regs[i]}")
 
         if is_indirect:
-            if indirect_local_var:
-                self.emit(f"mov r10, [rbp - {indirect_local_var.stack_offset}]", f"indirect callee {indirect_local_var.name}")
-            elif is_indirect_global:
-                self.emit(f"mov r10, [{safe_global_label(call.func.id)}]", f"indirect global callee {call.func.id}")
+            if n_args <= 4:
+                self.emit(f"mov r10, [rsp + {argument_storage}]", "restore captured indirect callee")
             else:
-                if n_args <= 4:
-                    self.emit("pop r10", "restore indirect callee from stack")
-                else:
-                    self.emit(f"mov r10, [rsp + {(n_args - 4) * 8}]", "read indirect callee above extra stack args")
+                self.emit(f"mov r10, [rsp + {(n_args - 4) * 8 + outgoing_padding + argument_storage}]", "restore captured indirect callee")
 
             has_any_call_dunder = any(
                 self.resolve_class_method(cname, "__call__") for cname in self.module.classes
@@ -13226,8 +13255,9 @@ include 'functions.inc'
                     self.emit("add rsp, 48", "cleanup shadow + 5th arg + align pad")
                 else:
                     m_extra = n_args - 4
-                    c_callee = 1 if needs_stack_callee else 0
-                    pad = 8 if ((c_callee + m_extra + 1) % 2 == 1) else 0
+                    # The outgoing argument block is aligned. Shifting one
+                    # register argument onto the stack needs another pad slot.
+                    pad = 8
                     self.emit(f"sub rsp, {8 + pad}", "make room for shifted 5th arg")
                     if pad > 0:
                         for i_ex in range(m_extra):
@@ -13274,8 +13304,12 @@ include 'functions.inc'
             self.emit("add rsp, 32", "restore shadow space")
 
         # If more than 4 arguments, cleanup extra stack args
-        if needs_stack_callee and n_args > 4:
-            self.emit(f"add rsp, {(n_args - 4) * 8 + 8}", "cleanup extra stack args & callee ptr")
-        elif n_args > 4:
+        if n_args > 4:
             extra_bytes = (n_args - 4) * 8
             self.emit(f"add rsp, {extra_bytes}", "cleanup stack args")
+        if outgoing_padding:
+            self.emit("add rsp, 8", "release outgoing alignment padding")
+        if argument_storage:
+            self.emit(f"add rsp, {argument_storage}", "release staged arguments")
+        if needs_stack_callee:
+            self.emit("add rsp, 16", "release captured callable")
