@@ -150,7 +150,10 @@ keyword-only signatures, dynamic `*iterable` and `**mapping` forwarding are
 explicitly rejected until their native binding is implemented. Literal tuple/list
 unpacking without nested stars is supported. This validation does not implement
 runtime TypeError propagation for arbitrary indirect calls or correct all
-default-lifetime semantics. Native user calls stage explicit arguments in Python
+default-lifetime semantics. Ordinary module functions and methods now retain
+nonconstant defaults initialized at their definition position; nested definitions,
+class-scope name resolution, complex decorators and introspection still require
+separate validation. Native user calls stage explicit arguments in Python
 evaluation order before placing them in ABI parameter order. Builtin/library
 adapters use separate code paths and require their own semantic validation.
 
@@ -163,6 +166,11 @@ indices, network failures and dynamic values may only fail during execution.
 Native exception behavior is still incomplete; use the CPython runtime backend
 when original Python exception semantics are required. Runtime packaging retains
 CPython exceptions but does not statically validate every possible execution path.
+Python scope/control-flow validation uses the build interpreter's compiler
+without executing the compiled code. This catches cases accepted by AST parsing
+alone, including misplaced return/break/continue/yield and duplicate parameters
+or keywords. It validates the host Python grammar; a target-version flag does
+not supply a different Python parser.
 
 ---
 

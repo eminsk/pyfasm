@@ -1627,6 +1627,7 @@ class AstAnalyzer:
     ):
         self.strings: List[StringLiteral] = []
         self.floats: List[FloatLiteral] = []
+        self._default_storage_counter = 0
         self.project_root: Optional[Path] = Path(project_root).resolve() if project_root else None
         self.py_version: Tuple[int, int] = py_version or (sys.version_info.major, sys.version_info.minor)
         self.py_micro: int = py_micro if py_micro is not None else sys.version_info.micro
@@ -1887,6 +1888,16 @@ class AstAnalyzer:
                 encl_bounds.pop()
 
         _validate_nonlocal_container(tree, [])
+
+        # ast.parse alone accepts structurally invalid programs such as a return
+        # outside a function, a break outside a loop and duplicate parameters.
+        # Ask the host compiler to validate scope/control-flow rules without
+        # executing the resulting code or importing project dependencies.
+        if not any(d.severity == "error" and d.file_path == key for d in module.diagnostics):
+            try:
+                compile(source_text, key, "exec", dont_inherit=True)
+            except SyntaxError as error:
+                module.diagnostics.append(from_syntax_error(error, file_path=key, source_text=source_text))
 
     def get_or_create_string(self, text: str) -> str:
         for s in self.strings:
@@ -2507,6 +2518,29 @@ class AstAnalyzer:
                 )
             )
 
+    def _capture_function_defaults(self, node: ast.FunctionDef, module: ParsedModule) -> List[ast.Assign]:
+        """Store nonconstant defaults at the definition's module/class position."""
+        assignments = []
+        if node.name.startswith(("_pyfasm_closure_", "_pyfasm_nested_", "_pyfasm_lambda_", "_pyfasm_genexp_")):
+            return assignments
+        for index, default in enumerate(node.args.defaults):
+            if isinstance(default, ast.Constant):
+                continue
+            self._default_storage_counter += 1
+            storage = f"_pyfasm_default_{self._default_storage_counter}"
+            while storage in module.global_vars or storage in module.functions:
+                self._default_storage_counter += 1
+                storage = f"_pyfasm_default_{self._default_storage_counter}"
+            module.global_vars[storage] = 0
+            self._record_global_var_type(module, storage, self._infer_node_type(default, {}), "")
+            assignments.append(ast.copy_location(ast.Assign(
+                targets=[ast.Name(id=storage, ctx=ast.Store())], value=default,
+            ), default))
+            reference = ast.copy_location(ast.Name(id=storage, ctx=ast.Load()), default)
+            reference._pyfasm_default_expression = default
+            node.args.defaults[index] = reference
+        return assignments
+
     def _extract_top_level_and_functions(
         self,
         tree: ast.AST,
@@ -2586,6 +2620,11 @@ class AstAnalyzer:
             owned_fn_keys: List[Tuple[ast.FunctionDef, bool, bool]] = []
             for stmt in tree.body:
                 if isinstance(stmt, ast.FunctionDef):
+                    # Ordinary module functions are defined in source order.
+                    # Capture nonconstant defaults at that point, rather than
+                    # evaluating them in the caller on every omitted argument.
+                    # Lifted closures manage their own per-instance environment.
+                    top_level_stmts.extend(self._capture_function_defaults(stmt, module))
                     func_defs.append(stmt)
                     fn = self._analyze_function(stmt)
                     added_primary = fn.name not in module.functions
@@ -2855,6 +2894,7 @@ class AstAnalyzer:
                             value=item.value
                         ))
             elif isinstance(item, ast.FunctionDef):
+                class_assigns.extend(self._capture_function_defaults(item, module))
                 for sub in ast.walk(item):
                     if isinstance(sub, ast.Assign):
                         for tgt in sub.targets:
