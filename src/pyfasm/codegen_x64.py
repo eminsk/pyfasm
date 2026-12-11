@@ -793,9 +793,11 @@ class X64CodeGen:
         final_args: List[Optional[ast.AST]] = [None] * len(formal_args)
 
         signature = getattr(getattr(target_fn, "ast_node", None), "args", None)
-        if signature is not None and (signature.vararg or signature.kwarg or signature.kwonlyargs):
-            self._call_binding_error(call, f"Native call to '{target_fn.name}' does not support its variadic or keyword-only signature")
+        if signature is not None and (signature.vararg or signature.kwarg):
+            self._call_binding_error(call, f"Native call to '{target_fn.name}' does not support its variadic signature")
         positional_only = {arg.arg for arg in getattr(signature, "posonlyargs", [])}
+        keyword_only = {arg.arg for arg in getattr(signature, "kwonlyargs", [])}
+        positional_count = sum(arg.name not in keyword_only for arg in formal_args)
 
         # A dynamically sized iterable cannot be expanded by guessing how many
         # parameters remain. Literal sequences have a known binding shape.
@@ -809,8 +811,8 @@ class X64CodeGen:
             else:
                 expanded_call_args.append(a)
 
-        if len(expanded_call_args) > len(formal_args):
-            self._call_binding_error(call, f"Too many positional arguments for '{target_fn.name}': expected at most {len(formal_args)}, received {len(expanded_call_args)}")
+        if len(expanded_call_args) > positional_count:
+            self._call_binding_error(call, f"Too many positional arguments for '{target_fn.name}': expected at most {positional_count}, received {len(expanded_call_args)}")
 
         # 1. Positional arguments
         for i, a in enumerate(expanded_call_args):
@@ -837,12 +839,20 @@ class X64CodeGen:
         defaults = getattr(target_fn, "defaults", [])
         if defaults:
             num_defaults = len(defaults)
-            num_no_defaults = len(formal_args) - num_defaults
+            num_no_defaults = positional_count - num_defaults
             for idx in range(len(final_args)):
                 if final_args[idx] is None:
                     d_idx = idx - num_no_defaults
-                    if 0 <= d_idx < num_defaults:
+                    if idx < positional_count and 0 <= d_idx < num_defaults:
                         final_args[idx] = defaults[d_idx]
+
+        keyword_defaults = dict(zip(
+            [arg.arg for arg in getattr(signature, "kwonlyargs", [])],
+            getattr(signature, "kw_defaults", []),
+        ))
+        for idx, formal in enumerate(formal_args):
+            if final_args[idx] is None and formal.name in keyword_defaults:
+                final_args[idx] = keyword_defaults[formal.name]
 
         missing = [arg.name for arg, value in zip(formal_args, final_args) if value is None]
         if missing:
@@ -862,9 +872,6 @@ class X64CodeGen:
 
         # 4. Filter and prepend self if applicable
         resolved = [a for a in final_args if a is not None]
-        if len(call.args) > len(formal_args):
-            resolved.extend(call.args[len(formal_args):])
-
         if self_node is not None:
             resolved = [self_node] + resolved
         return resolved
@@ -12860,7 +12867,8 @@ include 'functions.inc'
                 if f_arg.name == func_name:
                     defaults = getattr(self.current_func, "defaults", [])
                     num_defaults = len(defaults)
-                    num_no_defaults = len(self.current_func.args) - num_defaults
+                    signature = getattr(getattr(self.current_func, "ast_node", None), "args", None)
+                    num_no_defaults = len(self.current_func.args) - len(getattr(signature, "kwonlyargs", [])) - num_defaults
                     d_idx = idx - num_no_defaults
                     if 0 <= d_idx < num_defaults:
                         d_val = defaults[d_idx]

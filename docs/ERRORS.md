@@ -145,8 +145,9 @@ This diagnostic does not yet establish full validation of dynamic object attribu
 ### `E3004` — Invalid or unsupported argument binding
 
 Known native function and method calls reject missing, excess, duplicate,
-unknown keyword and positional-only-by-keyword arguments. Variadic and
-keyword-only signatures, dynamic `*iterable` and `**mapping` forwarding are
+unknown keyword and positional-only-by-keyword arguments. Required and optional
+keyword-only parameters are supported for known calls, including constructors.
+Variadic signatures, dynamic `*iterable` and `**mapping` forwarding are
 explicitly rejected until their native binding is implemented. Literal tuple/list
 unpacking without nested stars is supported. This validation does not implement
 runtime TypeError propagation for arbitrary indirect calls or correct all
