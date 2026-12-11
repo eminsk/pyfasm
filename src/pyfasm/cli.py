@@ -357,7 +357,8 @@ def main() -> int:
             print(f"[PyFASM ERROR] Project bundling failed:\n{log}", file=sys.stderr)
             return 1
 
-        print(f"[PyFASM SUCCESS] Project bundled into native executable: {out_bin}")
+        bundle_kind = "executable with bundled CPython runtime" if args.include_runtime else "executable"
+        print(f"[PyFASM SUCCESS] Project bundled into {bundle_kind}: {out_bin}")
         return 0
 
     gui_opt = True if getattr(args, "gui", False) else (False if getattr(args, "console", False) else None)

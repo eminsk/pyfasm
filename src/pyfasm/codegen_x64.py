@@ -807,6 +807,18 @@ class X64CodeGen:
                     if 0 <= d_idx < num_defaults:
                         final_args[idx] = defaults[d_idx]
 
+        # Native float parameters hold IEEE-754 bits, whereas integer arguments
+        # hold signed integer values. Convert after binding positional/keyword/
+        # default arguments, before passing them through the native ABI.
+        for idx, argument in enumerate(final_args):
+            if argument is not None and formal_args[idx].var_type.is_float():
+                actual_type = self._infer_expr_type(argument)
+                if actual_type.is_int() or actual_type.is_bool():
+                    final_args[idx] = ast.copy_location(ast.Call(
+                        func=ast.Name(id="float", ctx=ast.Load()),
+                        args=[argument], keywords=[],
+                    ), argument)
+
         # 4. Filter and prepend self if applicable
         resolved = [a for a in final_args if a is not None]
         if len(call.args) > len(formal_args):
