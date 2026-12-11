@@ -163,8 +163,7 @@ adapters use separate code paths and require their own semantic validation.
 
 Native compilation rejects exception objects bound with `except ... as name`,
 unsupported/dynamic/shadowed exception classes, `except*`, exception chaining,
-exception constructor payloads, control transfers that leave a protected finally
-region, and try frames across generator suspension. These constructs previously
+exception constructor payloads and try frames across generator suspension. These constructs previously
 could silently execute the wrong handler, skip cleanup, swallow an error or lose
 exception state. Use `bundle --include-runtime` when these semantics are needed.
 
@@ -181,9 +180,17 @@ objects, payloads, user-defined exception subclasses or alias resolution.
 or else block, including try/finally without except. An error in finally replaces
 the pending error. A bare raise in a local handler or during exceptional cleanup
 preserves its saved tag across intervening calls. Bare raise in a separate helper
-does not inherit the caller's active exception context yet. Return/break/continue
-leaving the protected body are still rejected; return from finally can suppress
-a pending error. Full cleanup and traceback semantics remain incomplete.
+does not inherit the caller's active exception context yet.
+
+Return/break/continue execute the finally regions they leave, from innermost to
+outermost. A return value is evaluated once and saved in its own frame slot before
+cleanup, including mutable references and floating-point bits. Cleanup runs with
+the handlers, active exception context and loop targets of the try's lexical scope.
+An overriding transfer or error cancels the pending transfer. A break/continue
+inside a loop contained by the protected region does not leave that region.
+Return/break/continue from finally can suppress a pending error. This covers native
+try/finally cleanup; context-manager exit and generator suspension are separate
+mechanisms and do not gain complete cleanup semantics from this change.
 
 Local bare `except:` handles the implemented same-function error paths. Stack
 snapshots discard unfinished expression/call temporaries on entering that handler.

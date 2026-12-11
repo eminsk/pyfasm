@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ## [Unreleased]
 
 ### Fixed
+- Run crossed native finally regions on return/break/continue, preserving the evaluated return value and lexical handler/loop context. Allow cleanup to replace a pending transfer with another transfer or error; keep contained loop jumps inside their protected region.
 - Match supported builtin native exception tags by the first applicable typed/tuple handler and basic exception hierarchy. Support payload-free builtin raises and preserve local reraises through intervening calls.
 - Execute native finally cleanup on normal/error paths, unmatched handlers and failures in except/else; a cleanup error replaces the pending tag. Exception objects, payloads and protected return/break/continue remain unsupported.
 - Propagate implemented native errors through generated direct/indirect calls, recursion, methods, constructors and closures using RAX result / EDX status, with checks before consuming results. Preserve the foreign/runtime ABI and turn uncaught executable-boundary status into an explicit error; callback and generator boundaries remain separate work.

@@ -137,7 +137,6 @@ if __name__ == '__main__':
 @pytest.mark.parametrize('source', [
     'try:\n    assert False\nexcept dynamic_error_type:\n    print(1)\nexcept:\n    print(2)\n',
     'try:\n    assert False\nexcept Exception as error:\n    print(error)\n',
-    'try:\n    return 3\nexcept:\n    pass\nfinally:\n    print(1)\n',
     'try:\n    yield 1\nexcept:\n    pass\n',
     pytest.param('try:\n    pass\nexcept* ValueError:\n    pass\n',
                  marks=pytest.mark.skipif(sys.version_info < (3, 11), reason='except* needs Python 3.11')),
