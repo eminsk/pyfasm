@@ -156,6 +156,13 @@ BUILTIN_EXCEPTIONS_AND_SYMBOLS: Set[str] = {
     "ctk", "np", "math", "sys", "os", "json", "itertools", "time", "re",
 }
 
+# Internal generated-call ABI: RAX is the result; EDX is zero on success or
+# one of these exception tags. Runtime/foreign calls retain their existing ABI.
+NATIVE_ERROR_TAGS = {
+    "AssertionError": 1, "ZeroDivisionError": 2, "RuntimeError": 3,
+    "StopIteration": 4, "unhandled raise": 5, "TypeError": 6,
+}
+
 class X64CodeGen:
     """Translates a ParsedModule into a complete FASM assembly program."""
 
@@ -177,6 +184,8 @@ class X64CodeGen:
         self.current_func: Optional[FunctionSymbol] = None
         self.loop_stack: List[Tuple[str, str]] = []  # (start_label, end_label)
         self.try_stack: List[str] = []
+        self._native_labels = {safe_asm_label(name) for name in module.functions}
+        self._native_labels.update(safe_asm_label(fn.name) for fn in module.functions.values())
         self.unresolved_symbols: Set[str] = set()
         self.unresolved_locations: Dict[str, Tuple[Optional[str], Optional[int], Optional[int], Optional[int]]] = {}
         self.diagnostics: List[CompilerDiagnostic] = list(getattr(module, "diagnostics", []))
@@ -385,11 +394,30 @@ class X64CodeGen:
         self.emit("ud2", "terminal error must never resume")
 
     def _emit_exception_transfer(self, kind: str) -> None:
+        self.emit(f"mov edx, {NATIVE_ERROR_TAGS[kind]}", f"native {kind} status")
         if self.try_stack:
             self.emit("mov rax, 1", kind)
             self.emit(f"jmp {self.try_stack[-1]}")
+        elif self.current_func:
+            self.emit(f"jmp .error_epilog_{safe_asm_label(self.current_func.name)}", "propagate to generated caller")
         else:
             self._emit_runtime_failure(kind)
+
+    def _emit_native_status_check(self) -> None:
+        success = self.new_label("native_call_ok")
+        self.emit("test edx, edx", "check generated-call exception status")
+        self.emit(f"jz {success}")
+        if self.try_stack:
+            self.emit(f"jmp {self.try_stack[-1]}", "unwind to local bare handler")
+        elif self.current_func:
+            self.emit(f"jmp .error_epilog_{safe_asm_label(self.current_func.name)}", "forward exception status")
+        else:
+            self.emit("jmp _pyfasm_unhandled_native_exception")
+        self.emit_raw(f"{success}:")
+
+    def _emit_native_indirect_call(self) -> None:
+        self.emit("call r10")
+        self._emit_native_status_check()
 
     def _prepare_exception_slots(self, fn: FunctionSymbol) -> None:
         """Reserve per-invocation RBP slots for local exception stack snapshots."""
@@ -443,6 +471,10 @@ class X64CodeGen:
             self.lines.append(f"    {instruction:<32} ; {comment}")
         else:
             self.lines.append(f"    {instruction}")
+        if self.current_func and instruction.startswith("call "):
+            target = instruction[5:].strip()
+            if target in self._native_labels or target.startswith("_pyfasm_vcall_"):
+                self._emit_native_status_check()
 
     def emit_raw(self, line: str) -> None:
         self.lines.append(line)
@@ -748,6 +780,7 @@ class X64CodeGen:
                             len_thunks.append((t_lbl, lm))
                 self.emit_raw(f"{lbl_true}:")
                 self.emit("mov rax, 1", "default truthiness for instance without __bool__/__len__")
+                self.emit("xor edx, edx", "successful dispatch")
                 self.emit("ret")
                 for t_lbl, lm in len_thunks:
                     self.emit_raw(f"{t_lbl}:")
@@ -777,6 +810,7 @@ class X64CodeGen:
                         self.emit(f"je {safe_asm_label(m)}")
             self.emit_raw(f"{lbl_ret0}:")
             self.emit("xor eax, eax")
+            self.emit("xor edx, edx", "successful dispatch fallback")
             self.emit("ret")
             self.emit_raw("")
 
@@ -2129,9 +2163,13 @@ class X64CodeGen:
                 lines.append("    ; Initialize imported modules in topological dependency order")
                 for minit in self.module.module_inits:
                     lines.append(f"    call {safe_asm_label(minit)}")
+                    lines.append("    test edx, edx")
+                    lines.append("    jnz _pyfasm_unhandled_native_exception")
 
             if self.module.main_func:
                 lines.append("    call main")
+                lines.append("    test edx, edx")
+                lines.append("    jnz _pyfasm_unhandled_native_exception")
                 lines.append("    mov ecx, eax")
                 lines.append("    mov edi, eax")
             else:
@@ -2192,6 +2230,14 @@ class X64CodeGen:
 
         self._emit_vcall_trampolines()
         self.emit_raw("_pyfasm_funcs_end:")
+        self.emit_raw("_pyfasm_unhandled_native_exception:")
+        for kind, tag in NATIVE_ERROR_TAGS.items():
+            next_kind = self.new_label("next_native_error")
+            self.emit(f"cmp edx, {tag}")
+            self.emit(f"jne {next_kind}")
+            self._emit_runtime_failure(kind)
+            self.emit_raw(f"{next_kind}:")
+        self._emit_runtime_failure("unknown native exception status")
 
         # Unresolved symbols must never become successful zero-returning stubs.
         if self.unresolved_symbols:
@@ -2545,6 +2591,8 @@ include 'functions.inc'
 
         # Epilog
         self.emit_raw(f".epilog_{safe_asm_label(fn.name)}:")
+        self.emit("xor edx, edx", "generated-call success status")
+        self.emit_raw(f".error_epilog_{safe_asm_label(fn.name)}:")
         for reg, off in reversed(save_offsets):
             self.emit(f"mov {reg}, [rbp - {off}]", f"restore callee-saved {reg}")
         self.emit("mov rsp, rbp")
@@ -2594,6 +2642,7 @@ include 'functions.inc'
                 self.emit(f"mov [r8 + {32 + arg.stack_offset}], rax", f"store stack arg {arg.name}")
 
         self.emit("mov rax, r8", "return generator object")
+        self.emit("xor edx, edx", "generated-call success status")
         self.emit("mov rsp, rbp")
         self.emit("pop rbp")
         self.emit("ret")
@@ -2643,6 +2692,8 @@ include 'functions.inc'
         self.emit("xor eax, eax", "return 0 on exhaust")
 
         self.emit_raw(f".{fn_lbl}_yield_exit:")
+        self.emit("xor edx, edx", "successful generator step")
+        self.emit_raw(f".error_epilog_{fn_lbl}:")
         self.emit("mov rsp, rbp")
         self.emit("pop r15")
         self.emit("pop r14")
@@ -3667,7 +3718,7 @@ include 'functions.inc'
                     self.emit("xor eax, eax", "return from __next__ on StopIteration")
                     self._emit_func_exit()
                 else:
-                    self._emit_runtime_failure("StopIteration")
+                    self._emit_exception_transfer("StopIteration")
             else:
                 if stmt.exc:
                     self._generate_expr(stmt.exc)
@@ -3676,7 +3727,7 @@ include 'functions.inc'
                 if self.try_stack:
                     self.emit(f"jmp {self.try_stack[-1]}", "jump to active except handler")
                 else:
-                    self._emit_runtime_failure("RuntimeError" if stmt.exc is None else "unhandled raise")
+                    self._emit_exception_transfer("RuntimeError" if stmt.exc is None else "unhandled raise")
 
         elif isinstance(stmt, ast.Assert):
             lbl_ok = self.new_label("assert_ok")
@@ -3686,11 +3737,7 @@ include 'functions.inc'
             self.emit_raw(f"{lbl_failed}:")
             if stmt.msg is not None:
                 self._generate_expr(stmt.msg)
-            if self.try_stack:
-                self.emit("mov rax, 1", "AssertionError")
-                self.emit(f"jmp {self.try_stack[-1]}")
-            else:
-                self._emit_runtime_failure("AssertionError")
+            self._emit_exception_transfer("AssertionError")
             self.emit_raw(f"{lbl_ok}:")
 
         elif isinstance(stmt, ast.Delete):
@@ -13256,6 +13303,7 @@ include 'functions.inc'
             )
             lbl_skip = self.new_label("skip_null_call")
             lbl_normal_call = self.new_label("indirect_normal")
+            lbl_native_call = self.new_label("indirect_native")
             lbl_check_obj = self.new_label("indirect_check_obj")
             lbl_closure_call = self.new_label("indirect_closure")
             lbl_dunder_call = self.new_label("indirect_dunder_call") if has_any_call_dunder else ""
@@ -13268,7 +13316,7 @@ include 'functions.inc'
             self.emit(f"jb {lbl_check_obj}")
             self.emit("lea r11, [_pyfasm_funcs_end]")
             self.emit("cmp r10, r11")
-            self.emit(f"jb {lbl_normal_call}")
+            self.emit(f"jb {lbl_native_call}")
             self.emit_raw(f"{lbl_check_obj}:")
             self.emit("mov r11, 505946434C4F5355h", "PYFCLOSU")
             self.emit("cmp [r10], r11")
@@ -13284,6 +13332,14 @@ include 'functions.inc'
             self.emit("sub rsp, 32", "shadow space for callee")
             self.emit("call r10")
             self.emit("add rsp, 32", "restore shadow space")
+            self.emit(f"jmp {lbl_done_call}")
+
+            self.emit_raw(f"{lbl_native_call}:")
+            for unused_reg in ["ecx", "edx", "r8d", "r9d"][n_args:]:
+                self.emit(f"xor {unused_reg}, {unused_reg}", "zero unused indirect arg reg")
+            self.emit("sub rsp, 32", "shadow space for generated callee")
+            self._emit_native_indirect_call()
+            self.emit("add rsp, 32")
             self.emit(f"jmp {lbl_done_call}")
 
             def _emit_env_self_call(is_dunder: bool) -> None:
@@ -13304,7 +13360,7 @@ include 'functions.inc'
                     else:
                         self.emit("mov r10, [r10 + 8]", "load closure fn ptr")
                     self.emit("sub rsp, 32")
-                    self.emit("call r10")
+                    self._emit_native_indirect_call()
                     self.emit("add rsp, 32")
                 elif n_args == 1:
                     self.emit("mov rdx, rcx")
@@ -13321,7 +13377,7 @@ include 'functions.inc'
                     else:
                         self.emit("mov r10, [r10 + 8]")
                     self.emit("sub rsp, 32")
-                    self.emit("call r10")
+                    self._emit_native_indirect_call()
                     self.emit("add rsp, 32")
                 elif n_args == 2:
                     self.emit("mov r8, rdx")
@@ -13337,7 +13393,7 @@ include 'functions.inc'
                     else:
                         self.emit("mov r10, [r10 + 8]")
                     self.emit("sub rsp, 32")
-                    self.emit("call r10")
+                    self._emit_native_indirect_call()
                     self.emit("add rsp, 32")
                 elif n_args == 3:
                     self.emit("mov r9, r8")
@@ -13350,7 +13406,7 @@ include 'functions.inc'
                     else:
                         self.emit("mov r10, [r10 + 8]")
                     self.emit("sub rsp, 32")
-                    self.emit("call r10")
+                    self._emit_native_indirect_call()
                     self.emit("add rsp, 32")
                 elif n_args == 4:
                     self.emit("sub rsp, 8", "align stack before 5th arg push")
@@ -13365,7 +13421,7 @@ include 'functions.inc'
                     else:
                         self.emit("mov r10, [r10 + 8]")
                     self.emit("sub rsp, 32")
-                    self.emit("call r10")
+                    self._emit_native_indirect_call()
                     self.emit("add rsp, 48", "cleanup shadow + 5th arg + align pad")
                 else:
                     m_extra = n_args - 4
@@ -13388,7 +13444,7 @@ include 'functions.inc'
                     else:
                         self.emit("mov r10, [r10 + 8]")
                     self.emit("sub rsp, 32")
-                    self.emit("call r10")
+                    self._emit_native_indirect_call()
                     self.emit(f"add rsp, {32 + 8 + pad}")
 
             self.emit_raw(f"{lbl_closure_call}:")
@@ -13401,7 +13457,7 @@ include 'functions.inc'
                 self.emit(f"jmp {lbl_done_call}")
 
             self.emit_raw(f"{lbl_skip}:")
-            self.emit("xor eax, eax", "safe fallback return 0 for unresolvable call")
+            self._emit_exception_transfer("TypeError")
             self.emit_raw(f"{lbl_done_call}:")
         else:
             if is_callable_inst:

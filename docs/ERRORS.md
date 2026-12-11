@@ -170,15 +170,23 @@ Python semantics are needed.
 
 Local bare `except:` handles the implemented same-function error paths. Stack
 snapshots discard unfinished expression/call temporaries on entering that handler.
-Cross-function unwinding, exception objects, reraising identity and complete
-finally semantics are still unimplemented. A failure in a called function cannot
-currently be caught by its caller's native handler.
+Generated native calls now return a separate exception status in EDX and test it
+before using RAX as a result. This propagates implemented errors through direct
+calls, recursion, constructors, methods, generated function pointers and closures
+to a caller's bare handler. Each frame restores its own callee-saved registers;
+the receiving handler restores its stack snapshot. Runtime/foreign calls retain
+their original ABI and are not assumed to return this status. There is no global
+pending-error variable. Exception objects, reraising identity and complete finally
+semantics remain unimplemented. Runtime-mediated callbacks, generator stepping,
+foreign C/DLL callers and asynchronous execution do not yet provide this checked
+exception boundary.
 
 Uncaught native assertion failures and zero divisors now terminate with status 1
 and a short diagnostic on stderr on Windows x64. `/`, `//`, and `%` guard integer
 and floating positive/negative zero. Bare raise without a local handler also fails;
 StopIteration retains its existing exhaustion protocol only for `__next__`.
-These are terminal native errors, without Python tracebacks or caller unwinding.
+At the executable boundary uncaught status becomes a terminal error without a
+Python traceback. Generated callers can catch implemented errors with bare except.
 Assertions use the shared truth-value path and evaluate their message expression
 only on failure; the terminal diagnostic reports the error kind, not the message
 value. The Linux/macOS syscall emission is not an execution validation on those OSes.
