@@ -5,6 +5,7 @@ import os
 import sys
 import tempfile
 import zipfile
+import subprocess
 from pathlib import Path
 import pytest
 from pyfasm.bundler import ProjectBundler
@@ -185,3 +186,73 @@ def test_clean_cache_functionality(tmp_path: Path):
     assert not asm_dir.exists()
     assert not pycache_dir.exists()
     assert not stamp_file.exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Runs the Windows launcher and host Python")
+@pytest.mark.parametrize("onefile", [True, False])
+def test_launcher_preserves_standard_streams_and_exit_status(tmp_path, onefile):
+    project = tmp_path / "project with spaces"
+    project.mkdir()
+    (project / "main.py").write_text(
+        "import sys\nprint('stdout marker')\nprint('stderr marker', file=sys.stderr)\nraise SystemExit(7)\n",
+        encoding="utf-8",
+    )
+    ok, output, log = ProjectBundler().bundle(str(project), is_gui=False, onefile=onefile)
+    assert ok, log
+    result = subprocess.run([output], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 7, result.stderr
+    assert result.stdout.strip() == "stdout marker"
+    assert result.stderr.strip() == "stderr marker"
+
+
+def test_bundle_preserves_resources_and_selected_environment(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "main.py").write_text("print(42)\n")
+    environment = project / "venv"
+    (environment / "Scripts").mkdir(parents=True)
+    (environment / "Scripts" / "python.exe").write_bytes(b"MZ fake interpreter")
+    site = environment / "Lib" / "site-packages"
+    site.mkdir(parents=True)
+    (site / "extension.cp315-win_amd64.pyd").write_bytes(b"MZ fake extension")
+    (site / "metadata.json").write_text('{"name":"vendor"}')
+    (environment / "pyvenv.cfg").write_text("home = C:/Python315\n")
+    resources = {
+        "intro.mp4": b"media",
+        "data.zip": b"archive resource",
+        "tool.exe": b"MZ tool",
+        "clip.info.json": b"{}",
+    }
+    for name, data in resources.items():
+        (project / name).write_bytes(data)
+    output = tmp_path / "new output" / "application.exe"
+    output.parent.mkdir()
+    original_zip = output.with_suffix(".zip")
+    original_zip.write_bytes(b"existing user archive")
+    ok, binary, log = ProjectBundler().bundle(
+        str(project), entry_script="main.py", output_exe=str(output), include_venv=True,
+    )
+    assert ok, log
+    with zipfile.ZipFile(binary) as payload:
+        for name, data in resources.items():
+            assert payload.read(name) == data
+        assert payload.read(".venv/Scripts/python.exe") == b"MZ fake interpreter"
+        assert payload.read(".venv/Lib/site-packages/extension.cp315-win_amd64.pyd") == b"MZ fake extension"
+        assert payload.read(".venv/Lib/site-packages/metadata.json") == b'{"name":"vendor"}'
+        assert "venv/pyvenv.cfg" not in payload.namelist()
+    assert original_zip.read_bytes() == b"existing user archive"
+
+
+def test_bundle_rejects_entry_outside_project_and_invalid_target(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "main.py").write_text("print(42)\n")
+    outside = tmp_path / "outside.py"
+    outside.write_text("print(99)\n")
+    bundler = ProjectBundler()
+    ok, _, log = bundler.bundle(str(project), entry_script=str(outside))
+    assert not ok and "inside" in log
+    ok, _, log = bundler.bundle(str(project), target="riscv")
+    assert not ok and "target" in log
+    ok, _, log = bundler.bundle(str(project), include_venv=True)
+    assert not ok and "environment" in log

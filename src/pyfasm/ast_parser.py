@@ -8,6 +8,8 @@ import ast
 import re
 import struct
 import sys
+import tokenize
+from pyfasm.module_discovery import discover_site_packages, find_binary_module, has_binary_extension
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Any, Set, Tuple
@@ -1637,8 +1639,7 @@ class AstAnalyzer:
         self._closure_cap_types: Dict[str, List[PyFasmType]] = {}
         self._genexp_arg_types: Dict[str, List[PyFasmType]] = {}
         self._current_func_name: str = ""
-        if self.project_root:
-            self._discover_site_packages()
+        self._discover_site_packages()
 
     @staticmethod
     def _ast_span(node: ast.AST) -> tuple:
@@ -1651,14 +1652,7 @@ class AstAnalyzer:
         return lineno, col, end_col
 
     def _is_binary_site_package(self, root_name: str) -> bool:
-        for sp in self._site_packages_dirs:
-            pkg_dir = sp / root_name
-            mod_file = sp / f"{root_name}.py"
-            if (pkg_dir.is_dir() and self._is_binary_extension_module(pkg_dir)) or (
-                mod_file.is_file() and self._is_binary_extension_module(mod_file)
-            ):
-                return True
-        return False
+        return find_binary_module(self._site_packages_dirs, root_name)
 
     def _validate_ast_tree(
         self,
@@ -1707,10 +1701,8 @@ class AstAnalyzer:
             if current_dir is not None:
                 resolved = self._resolve_local_module(mod_name, current_dir)
                 if resolved is not None:
-                    res_low = str(resolved).lower()
-                    if ".venv" not in res_low and "venv" not in res_low and "site-packages" not in res_low:
-                        return
-            if root in KNOWN_UNSUPPORTED_EXTERNAL_MODULES or self._is_binary_site_package(root):
+                    return
+            if root in KNOWN_UNSUPPORTED_EXTERNAL_MODULES or self._is_binary_site_package(mod_name.split(".")[0]):
                 ln, col, end_col = self._ast_span(imp_node)
                 module.diagnostics.append(
                     CompilerDiagnostic(
@@ -1729,6 +1721,21 @@ class AstAnalyzer:
                             "Use `pyfasm64 bundle` to package apps with external/C-extension dependencies, "
                             "or compile pure compute hotspots as `--target dll`."
                         ),
+                    )
+                )
+            else:
+                ln, col, end_col = self._ast_span(imp_node)
+                module.diagnostics.append(
+                    CompilerDiagnostic(
+                        severity="warning",
+                        code="W2006",
+                        message=f"Import '{mod_name}' could not be resolved to a supported native module or Python source",
+                        file_path=key,
+                        lineno=ln,
+                        col_offset=col,
+                        end_col_offset=end_col,
+                        source_line=_line_at(ln),
+                        hint="Check the project's environment and import paths; use --strict to reject unresolved imports.",
                     )
                 )
 
@@ -2035,27 +2042,8 @@ class AstAnalyzer:
         return module
 
     def _discover_site_packages(self) -> None:
-        """Finds active virtual environments (.venv, venv) to enable importing pure-Python packages."""
-        if not self.project_root:
-            return
-        roots_to_check = [self.project_root]
-        roots_to_check.extend(list(self.project_root.parents)[:3])
-        for r in roots_to_check:
-            for venv_name in (".venv", "venv"):
-                v = r / venv_name
-                if not v.is_dir():
-                    continue
-                # Windows site-packages
-                win_sp = v / "Lib" / "site-packages"
-                if win_sp.is_dir() and win_sp not in self._site_packages_dirs:
-                    self._site_packages_dirs.append(win_sp)
-                # Unix site-packages
-                lib_dir = v / "lib"
-                if lib_dir.is_dir():
-                    for py_dir in lib_dir.glob("python*"):
-                        u_sp = py_dir / "site-packages"
-                        if u_sp.is_dir() and u_sp not in self._site_packages_dirs:
-                            self._site_packages_dirs.append(u_sp)
+        """Resolve the project's environment without mixing parent environments."""
+        self._site_packages_dirs = discover_site_packages(self.project_root)
 
     @staticmethod
     def _is_binary_extension_module(path: Path) -> bool:
@@ -2071,13 +2059,7 @@ class AstAnalyzer:
         }
         if any(k in parts for k in known):
             return True
-        if path.is_file():
-            if path.suffix.lower() in (".pyd", ".so", ".dll"):
-                return True
-        elif path.is_dir():
-            if any(path.glob("*.pyd")) or any(path.glob("*.so")):
-                return True
-        return False
+        return has_binary_extension(path)
 
     def parse_file(self, file_path: str | Path, project_root: Optional[Path | str] = None) -> ParsedModule:
         """
@@ -2132,7 +2114,7 @@ class AstAnalyzer:
         module.float_literals = self.floats
         return module
 
-    def _resolve_local_module(self, mod_name: str, current_dir: Path) -> Optional[Path]:
+    def _resolve_local_module(self, mod_name: str, current_dir: Path, relative: bool = False) -> Optional[Path]:
         """Resolves an imported module name to a local or pure-Python venv file, strictly ignoring pyfasm itself."""
         if mod_name in ("pyfasm", "pyfasm64") or mod_name.startswith(("pyfasm.", "pyfasm64.")):
             return None
@@ -2149,25 +2131,23 @@ class AstAnalyzer:
         }
         if top_pkg in known_ext:
             return None
-        # 1. Try relative to current directory
-        cand1 = current_dir.joinpath(*parts).with_suffix(".py")
-        if cand1.exists() and cand1.is_file():
-            return cand1
-        cand2 = current_dir.joinpath(*parts, "__init__.py")
-        if cand2.exists() and cand2.is_file():
-            return cand2
+        # Absolute imports search the project root before a package's directory.
+        roots = [self.project_root, self.project_root / "src"] if self.project_root and not relative else []
+        roots.append(current_dir)
+        for base in roots:
+            package_init = base.joinpath(*parts, "__init__.py")
+            module_file = base.joinpath(*parts).with_suffix(".py")
+            for candidate in (package_init, module_file):
+                if candidate.is_file():
+                    return candidate
 
-        # 2. Try relative to project root
-        if self.project_root:
-            cand3 = self.project_root.joinpath(*parts).with_suffix(".py")
-            if cand3.exists() and cand3.is_file():
-                return cand3
-            cand4 = self.project_root.joinpath(*parts, "__init__.py")
-            if cand4.exists() and cand4.is_file():
-                return cand4
+        if relative:
+            return None
 
         # 3. Try site-packages from project venv (pure-Python packages only)
         for sp in self._site_packages_dirs:
+            if find_binary_module([sp], parts[0]):
+                continue
             cand5 = sp.joinpath(*parts).with_suffix(".py")
             if cand5.exists() and cand5.is_file() and not self._is_binary_extension_module(cand5):
                 return cand5
@@ -2295,11 +2275,6 @@ class AstAnalyzer:
         if any(ign in path_str for ign in ["__pycache__", ".git", ".pytest_cache"]):
             return
 
-        # If it's inside venv or site-packages, make sure it's not a binary extension
-        if any(v in path_str for v in [".venv", "venv", "site-packages"]):
-            if self._is_binary_extension_module(real_path.parent) or self._is_binary_extension_module(real_path):
-                return
-
         # Never add pyfasm / pyfasm64 source itself
         if ("pyfasm" in real_path.parts or "pyfasm64" in real_path.parts) and "src" in real_path.parts:
             try:
@@ -2325,15 +2300,16 @@ class AstAnalyzer:
             return
 
         try:
-            source_code = real_path.read_text(encoding="utf-8-sig").lstrip("\ufeff")
-        except OSError as e:
+            with tokenize.open(str(real_path)) as source_file:
+                source_code = source_file.read()
+        except (OSError, UnicodeError, SyntaxError) as e:
             module.diagnostics.append(
                 CompilerDiagnostic(
                     severity="error",
                     code="E1002",
                     message=f"Cannot read source file {real_path}: {e}",
                     file_path=str(real_path),
-                    hint="Check file permissions and encoding (expected UTF-8).",
+                    hint="Check file permissions and the Python source encoding declaration (PEP 263).",
                 )
             )
             return
@@ -2350,8 +2326,7 @@ class AstAnalyzer:
             mod_prefix_pre = f"_{mod_prefix_pre}"
         pending_routes = self._prepare_fastapi_routes_in_tree(tree, mod_prefix=mod_prefix_pre)
 
-        if not any(v in path_str for v in (".venv", "venv", "site-packages")):
-            self._validate_ast_tree(tree, module, str(real_path), source_code, current_dir=real_path.parent)
+        self._validate_ast_tree(tree, module, str(real_path), source_code, current_dir=real_path.parent)
         try:
             tree = preprocess_ast(tree, py_version=self.py_version, py_micro=self.py_micro)
         except Exception as e:
@@ -2394,17 +2369,28 @@ class AstAnalyzer:
                         self._parse_file_recursive(dep, module, is_entry=False)
             elif isinstance(node, ast.ImportFrom):
                 mod_name = node.module or ""
+                import_dir = real_path.parent
+                if node.level:
+                    for _ in range(node.level - 1):
+                        import_dir = import_dir.parent
                 if not mod_name and node.names:
                     for alias in node.names:
-                        dep = self._resolve_local_module(alias.name, real_path.parent)
+                        dep = self._resolve_local_module(alias.name, import_dir, relative=bool(node.level))
                         if dep and dep != real_path:
                             self._parse_file_recursive(dep, module, is_entry=False)
                 elif mod_name:
                     if mod_name in ("pyfasm", "pyfasm64") or mod_name.startswith(("pyfasm.", "pyfasm64.")):
                         continue
-                    dep = self._resolve_local_module(mod_name, real_path.parent)
+                    dep = self._resolve_local_module(mod_name, import_dir, relative=bool(node.level))
                     if dep and dep != real_path:
                         self._parse_file_recursive(dep, module, is_entry=False)
+
+                    # `from package import submodule` must also discover the submodule.
+                    if dep and dep.name == "__init__.py":
+                        for alias in node.names:
+                            child = self._resolve_local_module(alias.name, dep.parent, relative=True)
+                            if child and child != real_path:
+                                self._parse_file_recursive(child, module, is_entry=False)
 
                     # Register import aliases: `from mod import name as alias`
                     for alias in node.names:

@@ -19,6 +19,7 @@ Warnings (`Wxxxx`) still allow compilation to succeed in default mode (emitting 
 | **`E2003`** | `error` | Semantic Check | Invalid `nonlocal <name>` with no enclosing function binding |
 | **`W2004`** / **`E2004`** | `warning` (strict -> `error`) | Semantic Check | `with <expr>:` where `<expr>` is not `open(...)` or a class defining `__enter__`/`__exit__` |
 | **`W2005`** / **`E2005`** | `warning` (strict -> `error`) | Import Check | Unsupported external or binary C-extension module import (`pandas`, `asyncio`, `torch`, etc.) |
+| **`W2006`** / **`E2006`** | `warning` (strict -> `error`) | Import Check | Import cannot be resolved in the selected project environment |
 | **`W2006`** / **`E2006`** | `warning` (strict -> `error`) | OOP Check | Class defines a magic method not wired for automatic dispatch (`__getattr__`, `__hash__`, `__del__`, etc.) |
 | **`W3001`** / **`E3001`** | `warning` (strict -> `error`) | Codegen | Unresolved external symbol (fallback stub returning `0` emitted) |
 | **`E4001`** | `error` | Assembler | FASM assembly error (includes `.asm` file, line number, instruction, and hint) |
@@ -133,3 +134,11 @@ In default mode, PyFASM64 emits a safe `xor eax, eax` stub so compilation comple
 ### `E4001` & `E4002` — FASM Assembler Diagnostics
 
 When the backend assembler reports an error, PyFASM64 extracts the `.asm` file path, line number, offending instruction, and FASM error message (e.g., `undefined symbol`, `invalid operand`, `error reading file`), and provides a targeted hint. If FASM itself fails to launch (`E4002`), check executable permissions and `PYFASM_FASM_PATH` / `PYFASM_INCLUDE_PATH`.
+
+### `W2006` — Unresolved Import
+
+`W2006` means an import could not be resolved to a supported native/adapted module
+or Python source in the selected project environment. Check the import name and
+environment. `--strict` promotes this warning to `E2006`.
+
+See [dependency support and limitations (Russian)](DEPENDENCIES_RU.md).
