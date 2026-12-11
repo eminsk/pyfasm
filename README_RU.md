@@ -5,6 +5,7 @@
 Этот дополнительный режим включает CPython и пакеты с загрузчиком FASM.
 Нативный `compile` поддерживает подмножество Python и API библиотек.
 Подробнее: [сборка с runtime и ограничения](docs/RUNTIME.md).
+Задачи и критерии готовности: [план развития совместимости](docs/ROADMAP_RU.md).
 
 > 🌐 **Язык / Language:** [🇬🇧 English](https://github.com/eminsk/pyfasm/blob/main/README.md) | **Русский (Russian Documentation)**
 
