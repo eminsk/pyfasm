@@ -42,7 +42,7 @@ class ProjectBundler:
         script_posix = str(entry_script).replace("\\", "/")
         proj_dir_posix = str(proj_dir_path).replace("\\", "/")
         entry_rel = Path(entry_script).name
-        app_name_safe = "".join(c if c.isalnum() else "_" for c in app_title)
+        app_name_safe = "".join(c if c.isascii() and c.isalnum() else "_" for c in app_title)
         if build_stamp:
             app_name_safe += "_" + "".join(c if c.isalnum() else "_" for c in build_stamp)
 
@@ -260,11 +260,12 @@ section '.data' data readable writeable
     env_unbuf_name  db 'PYTHONUNBUFFERED', 0
     env_unbuf_val   db '1', 0
 
-    cmd_prefix      db 'cmd.exe /d /c if exist "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}\\{stamp_file}" (call "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}\\run.bat") else (if not exist "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}" mkdir "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}" & tar -xf "', 0
-    cmd_mid         db '" -C "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}" && echo 1 > "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}\\{stamp_file}" && call "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}\\run.bat")', 0
+    cmd_prefix      du 'cmd.exe /d /c if exist "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}\\{stamp_file}" (call "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}\\run.bat") else (if not exist "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}" mkdir "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}" & tar -xf "', 0
+    cmd_mid         du '" -C "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}" && echo 1 > "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}\\{stamp_file}" && call "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}\\run.bat")', 0
+    command_env     du '_PYFASM_COMMAND_LINE', 0
 
-    sz_self_exe     rb 1024
-    sz_full_cmd     rb 8192
+    sz_self_exe     rw 32768
+    sz_full_cmd     rw 32768
 
     startup_info    STARTUPINFO
     process_info    PROCESS_INFORMATION
@@ -283,43 +284,52 @@ start:
     lea     rdx, [env_unbuf_val]
     call    [SetEnvironmentVariableA]
 
+    call    [GetCommandLineW]
+    mov     rdx, rax
+    lea     rcx, [command_env]
+    call    [SetEnvironmentVariableW]
+
     ; Get path to own executable
     xor     ecx, ecx
     lea     rdx, [sz_self_exe]
-    mov     r8d, 1024
-    call    [GetModuleFileNameA]
+    mov     r8d, 32768
+    call    [GetModuleFileNameW]
+    test    eax, eax
+    jz      .exit_err
+    cmp     eax, 28000
+    jae     .exit_err
 
     ; Build full command line: cmd_prefix + sz_self_exe + cmd_mid
     cld
     lea     rdi, [sz_full_cmd]
     lea     rsi, [cmd_prefix]
 .copy_prefix:
-    lodsb
-    test    al, al
+    lodsw
+    test    ax, ax
     jz      .done_prefix
-    stosb
+    stosw
     jmp     .copy_prefix
 .done_prefix:
 
     lea     rsi, [sz_self_exe]
 .copy_exe:
-    lodsb
-    test    al, al
+    lodsw
+    test    ax, ax
     jz      .done_exe
-    stosb
+    stosw
     jmp     .copy_exe
 .done_exe:
 
     lea     rsi, [cmd_mid]
 .copy_mid:
-    lodsb
-    stosb
-    test    al, al
+    lodsw
+    stosw
+    test    ax, ax
     jnz     .copy_mid
 
     ; Initialize startup_info
     lea     rcx, [startup_info]
-    call    [GetStartupInfoA]
+    call    [GetStartupInfoW]
 {gui_si_patch}
     ; Launch command
     xor     ecx, ecx
@@ -335,7 +345,7 @@ start:
     lea     rax, [process_info]
     mov     [rsp + 72], rax                     ; lpProcessInformation
 
-    call    [CreateProcessA]
+    call    [CreateProcessW]
     test    rax, rax
     jz      .exit_err
 
@@ -365,9 +375,11 @@ section '.idata' import data readable writeable
 
     import kernel32, \\
            SetEnvironmentVariableA, 'SetEnvironmentVariableA', \\
-           GetModuleFileNameA, 'GetModuleFileNameA', \\
-           GetStartupInfoA, 'GetStartupInfoA', \\
-           CreateProcessA, 'CreateProcessA', \\
+           GetModuleFileNameW, 'GetModuleFileNameW', \\
+           GetStartupInfoW, 'GetStartupInfoW', \\
+           CreateProcessW, 'CreateProcessW', \\
+           GetCommandLineW, 'GetCommandLineW', \\
+           SetEnvironmentVariableW, 'SetEnvironmentVariableW', \\
            WaitForSingleObject, 'WaitForSingleObject', \\
            GetExitCodeProcess, 'GetExitCodeProcess', \\
            CloseHandle, 'CloseHandle', \\
@@ -491,6 +503,8 @@ section '.idata' import data readable writeable
         include_venv: bool = False,
         export_fasm_dir: Optional[str] = None,
         icon_path: Optional[str] = None,
+        include_runtime: bool = False,
+        python_executable: Optional[str] = None,
     ) -> Tuple[bool, str, str]:
         """
         Bundles a project, its dependencies, and tools (ffmpeg, mpv) into a single monolithic standalone executable.
@@ -506,6 +520,11 @@ section '.idata' import data readable writeable
 
         if include_venv and find_project_venv(proj_path) is None:
             return False, "", "--include-venv requires an existing project .venv or venv environment."
+
+        if include_runtime and (include_venv or not onefile):
+            return False, "", "--include-runtime requires onefile mode and replaces --include-venv."
+        if python_executable and not include_runtime:
+            return False, "", "--python requires --include-runtime."
 
         if entry_script and not Path(entry_script).is_absolute():
             entry_script = str(proj_path / entry_script)
@@ -553,6 +572,21 @@ section '.idata' import data readable writeable
                 target_norm = "macos"
 
         out_bin.parent.mkdir(parents=True, exist_ok=True)
+
+        runtime = None
+        runtime_files = []
+        if include_runtime:
+            if target_norm != "win64":
+                return False, "", "Python runtime packaging currently supports only win64."
+            from pyfasm.python_runtime import WindowsPythonRuntime
+            try:
+                runtime = WindowsPythonRuntime(proj_path, entry_path, python_executable)
+                runtime_files = list(runtime.files())
+            except (ValueError, OSError, SyntaxError) as exc:
+                return False, "", str(exc)
+            for reserved in ("_runtime", "pyfasm-runtime.json", "_pyfasm_bootstrap.py"):
+                if (proj_path / reserved).exists():
+                    return False, "", f"Project uses reserved runtime path: {reserved}"
 
         # Generate Launcher Assembly with unique build stamp
         build_stamp = f".stamp_{uuid.uuid4().hex}"
@@ -623,6 +657,20 @@ section '.idata' import data readable writeable
                                     zf.write(path, arcname=archive_name)
                                     added_arcnames.add(archive_name)
 
+                if runtime is not None:
+                    import json
+                    try:
+                        for path, archive_name in runtime_files:
+                            zf.write(path, arcname=archive_name)
+                            added_arcnames.add(archive_name)
+                    except (ValueError, OSError) as exc:
+                        return False, "", f"Cannot collect Python runtime: {exc}"
+                    zf.writestr("pyfasm-runtime.json", json.dumps({
+                        "backend": "cpython", "version": runtime.info['version'],
+                        "platform": "win32", "bits": 64,
+                        "distributions": runtime.info['distributions'],
+                    }, indent=2))
+
                 # 2. Add runner scripts (run.bat and run.sh)
                 try:
                     entry_rel_posix = str(entry_path.relative_to(proj_path)).replace("\\", "/")
@@ -662,6 +710,9 @@ section '.idata' import data readable writeable
                     f'    python "{entry_rel_win}" %*\r\n'
                     f')\r\n'
                 )
+                if runtime is not None:
+                    bat_script = runtime.runner(entry_rel_win, is_gui)
+                    zf.writestr("_pyfasm_bootstrap.py", runtime.bootstrap(entry_rel_posix))
                 zf.writestr("run.bat", bat_script)
                 added_arcnames.add("run.bat")
 
@@ -692,9 +743,17 @@ section '.idata' import data readable writeable
                             added_arcnames.add(bp.name)
 
             # Append zip payload directly to the executable
-            payload_data = payload_path.read_bytes()
-            with open(out_bin, "ab") as f_out:
-                f_out.write(payload_data)
+            try:
+                with open(out_bin, "ab") as f_out:
+                    with open(payload_path, "rb") as f_payload:
+                        shutil.copyfileobj(f_payload, f_out)
+            except OSError as exc:
+                for incomplete in (out_bin, payload_path):
+                    try:
+                        incomplete.unlink()
+                    except OSError:
+                        pass
+                return False, "", f"Cannot write bundled executable (check free disk space): {exc}"
 
             if export_fasm_dir:
                 from pyfasm.fasm_exporter import FasmExporter

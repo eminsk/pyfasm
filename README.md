@@ -1,5 +1,11 @@
 # PyFASM64: Universal Python-to-Pure FASM x86_64 Native Compiler
 
+For original installed GUI/scientific libraries on Windows x64, use
+`pyfasm64 bundle PROJECT --include-runtime --python PATH_TO_PYTHON`.
+This optional backend embeds CPython and installed packages behind a FASM launcher.
+Native `compile` supports a subset of Python and library APIs.
+See [runtime packaging and limitations](docs/RUNTIME.md).
+
 > 🌐 **Language / Язык:** **English** | [🇷🇺 Русский (Russian Documentation)](https://github.com/eminsk/pyfasm/blob/main/README_RU.md)
 
 [![PyPI - Version](https://img.shields.io/pypi/v/pyfasm64?style=flat&logo=pypi&logoColor=white)](https://pypi.org/project/pyfasm64/)

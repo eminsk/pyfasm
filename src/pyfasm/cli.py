@@ -249,6 +249,8 @@ def main() -> int:
     p_bundle.add_argument("--target", choices=["win64", "linux", "macos", "apple"], default="win64", help="Target OS platform for launcher (win64, linux, macos)")
     p_bundle.add_argument("--include-bin", action="append", default=[], help="Path to external binary or tool to include inside the bundle (e.g. ffmpeg.exe, mpv-2.dll)")
     p_bundle.add_argument("--include-venv", action="store_true", help="Copy the nearest project .venv/venv (requires a compatible base Python; does not make a venv relocatable)")
+    p_bundle.add_argument("--include-runtime", action="store_true", help="Include Windows x64 CPython and all installed packages; preserves original library behavior")
+    p_bundle.add_argument("--python", dest="python_executable", help="Project Python interpreter for --include-runtime (default: nearest project environment)")
     p_bundle.add_argument("--dir-mode", action="store_true", help="Build directory-wrapper launcher instead of monolithic single-file")
     p_bundle.add_argument("--export-fasm", "-f", nargs="?", const="FASM", default=None, help="Export complete self-contained compilable FASM source directory with build scripts (default: FASM)")
     p_bundle.add_argument("--icon", default=None, help="Path to .ico icon file for PE resources, window, and taskbar")
@@ -347,6 +349,8 @@ def main() -> int:
             include_venv=args.include_venv,
             export_fasm_dir=args.export_fasm,
             icon_path=args.icon,
+            include_runtime=args.include_runtime,
+            python_executable=args.python_executable,
         )
 
         if not success:

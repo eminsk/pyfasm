@@ -49,6 +49,36 @@ def get_core_x64_data() -> str:
 
 def get_core_x64_code() -> str:
     return r"""
+; list.pop(index): retain order and accept negative indices.
+_pyfasm_list_pop_index:
+    ; RCX = list, RDX = index; volatile registers only.
+    test rcx, rcx
+    jz .empty
+    mov r8, [rcx]
+    test rdx, rdx
+    jns .normalized
+    add rdx, r8
+.normalized:
+    test rdx, rdx
+    js .empty
+    cmp rdx, r8
+    jae .empty
+    mov rax, [rcx + rdx * 8 + 8]
+    dec r8
+.shift:
+    cmp rdx, r8
+    jae .done
+    mov r9, [rcx + rdx * 8 + 16]
+    mov [rcx + rdx * 8 + 8], r9
+    inc rdx
+    jmp .shift
+.done:
+    mov [rcx], r8
+    ret
+.empty:
+    xor eax, eax
+    ret
+
 ; ============================================================
 ; Generator Draining & Slice Assignment
 ; ============================================================

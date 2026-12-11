@@ -5,6 +5,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
+## [2.4.0] - 2026-12-11
+
+### Added
+- Explicit Windows x64 CPython compatibility backend: `bundle --include-runtime --python PATH` packages the interpreter, standard library, Tcl/Tk and all installed packages with native extensions, DLLs, resources and metadata. This backend retains CPython semantics behind a FASM launcher.
+- Validate runtime platform/options, missing entry dependencies and conflicting collected files before assembly. Include a distribution manifest and path-only editable sources.
+- Runtime integration checks for Unicode paths, quoted/empty/Unicode arguments, clean PATH, invalid external Python environment variables, SQLite, TLS and Tcl.
+
+### Fixed
+- Use wide WinAPI for Windows single-file launchers and preserve original runtime command-line arguments.
+- Honor `list.pop(index)` for valid positive and negative indices while retaining list order.
+- Support dynamic Pygame Rect geometry access and anchor assignment via `getattr/setattr`.
+- Reject unsupported native `min/max` keyword arguments with `E3002` instead of silently ignoring them.
+- Stream large payloads into EXEs and remove partial outputs when appending fails, including disk exhaustion.
+
+### Validation and scope
+- Real application checks: PyQt6 calculator, Pygame domino screens, NumPy calculations and CustomTkinter resources. The original Main229.py UI passed five solver scenarios with an actual TkAgg canvas in a runtime bundle while build sources/environment were unavailable.
+- Native compilation still supports a subset of Python/library APIs; the native domino application remains unsupported. Runtime collection currently requires Windows x64 CPython and excludes Conda/PyPy layouts. See `docs/RUNTIME.md`.
+
 ## [2.3.8] - 2026-12-11
 
 ### Fixed

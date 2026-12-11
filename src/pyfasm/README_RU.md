@@ -1,5 +1,11 @@
 # PyFASM64: Универсальный нативный компилятор Python в чистый машинный код FASM x86_64
 
+Для оригинальных установленных GUI и научных библиотек на Windows x64:
+`pyfasm64 bundle ПРОЕКТ --include-runtime --python ПУТЬ_К_PYTHON`.
+Этот дополнительный режим включает CPython и пакеты с загрузчиком FASM.
+Нативный `compile` поддерживает подмножество Python и API библиотек.
+Подробнее: [сборка с runtime и ограничения](docs/RUNTIME.md).
+
 > 🌐 **Язык / Language:** [🇬🇧 English](https://github.com/eminsk/pyfasm/blob/main/README.md) | **Русский (Russian Documentation)**
 
 [![PyPI - Version](https://img.shields.io/pypi/v/pyfasm64?style=flat&logo=pypi&logoColor=white)](https://pypi.org/project/pyfasm64/)

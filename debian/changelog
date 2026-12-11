@@ -1,3 +1,11 @@
+python3-pyfasm64 (2.4.0-1) stable; urgency=medium
+
+  * Add Windows x64 CPython runtime compatibility bundles.
+  * Fix Unicode launch paths, runtime arguments, native list pop and Pygame Rect attributes.
+  * Diagnose unsupported native min/max keyword arguments.
+
+ -- eminsk <M_N_N@tut.by>  Fri, 11 Dec 2026 22:00:00 +0000
+
 python3-pyfasm64 (2.3.8-1) stable; urgency=medium
 
   * Release version 2.3.8.
