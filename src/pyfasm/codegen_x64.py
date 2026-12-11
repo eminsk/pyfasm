@@ -9067,6 +9067,16 @@ include 'functions.inc'
                 else self._infer_expr_type(call.func.value)
             )
             if val_type.is_list():
+                if call.args:
+                    self.emit("sub rsp, 48", "list.pop(index) receiver and shadow space")
+                    self._generate_expr(call.func.value)
+                    self.emit("mov [rsp + 32], rax")
+                    self._generate_expr(call.args[0])
+                    self.emit("mov rdx, rax", "pop index")
+                    self.emit("mov rcx, [rsp + 32]", "list receiver")
+                    self.emit("call _pyfasm_list_pop_index")
+                    self.emit("add rsp, 48")
+                    return
                 if var:
                     self.emit(f"mov rcx, [rbp - {var.stack_offset}]", "list_ptr")
                 else:
@@ -9542,6 +9552,15 @@ include 'functions.inc'
             return
 
         if func_name in ("min", "max") and call.args:
+            if call.keywords:
+                src_file = getattr(self.current_func, "source_file", None) if self.current_func else None
+                self.diagnostics.append(CompilerDiagnostic(
+                    severity="error", code="E3002",
+                    message=f"Native {func_name}() does not support keyword arguments (key/default or **kwargs)",
+                    file_path=src_file, lineno=getattr(call, "lineno", None),
+                    col_offset=getattr(call, "col_offset", 0) + 1,
+                    hint="Use `pyfasm64 bundle --include-runtime` to preserve Python min/max semantics.",
+                ))
             is_max = (func_name == "max")
             if len(call.args) >= 2:
                 is_flt = any(self._infer_expr_type(a).is_float() for a in call.args)
@@ -9718,7 +9737,10 @@ include 'functions.inc'
             self.emit("pop rdx", "attr_name")
             self.emit("pop r8", "default_val")
             self.emit("sub rsp, 32", "shadow space")
-            self.emit("call _pyfasm_getattr")
+            if self.target == "win64" and "pygame" in self.features and self._looks_like_pygame_rect(call.args[0]):
+                self.emit("call _pyfasm_pg_rect_getattr")
+            else:
+                self.emit("call _pyfasm_getattr")
             self.emit("add rsp, 32")
             return
 
@@ -9743,7 +9765,10 @@ include 'functions.inc'
             self.emit("pop rdx", "attr_name")
             self.emit("pop r8", "val")
             self.emit("sub rsp, 32", "shadow space")
-            self.emit("call _pyfasm_setattr")
+            if self.target == "win64" and "pygame" in self.features and self._looks_like_pygame_rect(call.args[0]):
+                self.emit("call _pyfasm_pg_rect_setattr")
+            else:
+                self.emit("call _pyfasm_setattr")
             self.emit("add rsp, 32")
             return
 

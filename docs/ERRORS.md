@@ -22,6 +22,7 @@ Warnings (`Wxxxx`) still allow compilation to succeed in default mode (emitting 
 | **`W2006`** / **`E2006`** | `warning` (strict -> `error`) | Import Check | Import cannot be resolved in the selected project environment |
 | **`W2006`** / **`E2006`** | `warning` (strict -> `error`) | OOP Check | Class defines a magic method not wired for automatic dispatch (`__getattr__`, `__hash__`, `__del__`, etc.) |
 | **`W3001`** / **`E3001`** | `warning` (strict -> `error`) | Codegen | Unresolved external symbol (fallback stub returning `0` emitted) |
+| **`E3002`** | `error` | Codegen | Native `min/max` keyword arguments are unsupported; use runtime bundling |
 | **`E4001`** | `error` | Assembler | FASM assembly error (includes `.asm` file, line number, instruction, and hint) |
 | **`E4002`** | `error` | Assembler | FASM assembler binary missing or failed to execute |
 

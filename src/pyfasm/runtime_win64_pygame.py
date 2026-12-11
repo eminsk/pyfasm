@@ -1,4 +1,5 @@
 """Win64 native 2D game engine runtime (GDI double-buffered backbuffer + events + input) for pygame."""
+from .runtime_pygame_rect import rect_attribute_code, rect_attribute_data
 
 WIN64_PYGAME_RUNTIME_DATA = """
     ; --- Native Pygame Win32 GDI Runtime Data ---
@@ -3784,3 +3785,6 @@ _pyfasm_pg_mixer_noop:
     mov     rax, 1
     ret
 """
+
+WIN64_PYGAME_RUNTIME_DATA += "\n" + rect_attribute_data()
+WIN64_PYGAME_RUNTIME_CODE += "\n" + rect_attribute_code()

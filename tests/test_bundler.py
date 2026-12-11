@@ -11,6 +11,28 @@ import pytest
 from pyfasm.bundler import ProjectBundler
 
 
+def test_payload_write_failure_removes_partial_executable(tmp_path, monkeypatch):
+    project = tmp_path / 'project'
+    project.mkdir()
+    (project / 'main.py').write_text('print(42)\n')
+    output = tmp_path / 'application.exe'
+
+    import shutil
+    original_copy = shutil.copyfileobj
+
+    def no_space(source, destination, *args, **kwargs):
+        if getattr(destination, 'name', None) == str(output):
+            raise OSError(28, 'No space left on device')
+        return original_copy(source, destination, *args, **kwargs)
+
+    monkeypatch.setattr('pyfasm.bundler.shutil.copyfileobj', no_space)
+    ok, _, log = ProjectBundler().bundle(str(project), output_exe=str(output))
+    assert not ok
+    assert 'free disk space' in log
+    assert not output.exists()
+    assert not list(tmp_path.glob('.pyfasm-payload-*.zip'))
+
+
 def test_generate_launcher_asm_win64():
     bundler = ProjectBundler()
     asm = bundler.generate_launcher_asm(
