@@ -137,6 +137,30 @@ class VoidType(PyFasmType):
     size_bytes: int = 0
 
 
+@dataclass(frozen=True)
+class ExceptionType(PyFasmType):
+    name: str = "exception"
+    size_bytes: int = 8
+
+
+@dataclass(frozen=True)
+class OptionalExceptionType(ExceptionType):
+    """Context-exit value: an exception object or the native None value."""
+    name: str = "optional_exception"
+
+
+@dataclass(frozen=True)
+class ExceptionArgType(PyFasmType):
+    """Pointer to an explicitly tagged scalar in an exception args tuple."""
+    name: str = "exception_arg"
+    size_bytes: int = 8
+
+
+@dataclass(frozen=True)
+class ExceptionArgsType(TupleType):
+    element_type: Optional[PyFasmType] = ExceptionArgType()
+
+
 # Singletons
 TYPE_INT = IntType()
 TYPE_FLOAT = FloatType()
@@ -157,6 +181,8 @@ def resolve_type(type_name: Optional[str]) -> PyFasmType:
     if not type_name:
         return TYPE_INT  # Default to 64-bit integer if unannotated
     norm = type_name.strip().lower()
+    if norm in ("exception", "baseexception"):
+        return ExceptionType()
     if norm in ("int", "i64", "long"):
         return TYPE_INT
     if norm in ("float", "f64", "double"):

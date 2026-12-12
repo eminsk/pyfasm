@@ -1153,6 +1153,8 @@ _pyfasm_http_handle_client:
     mov     r10, [_pyfasm_http_param_vals + 40]
     mov     [rsp + 40], r10
     call    rax
+    test    edx, edx
+    jnz     _pyfasm_unhandled_native_exception
 
     ; Serialize response rax according to return_kind [r12 + 24]
     mov     r13, [r12 + 24]

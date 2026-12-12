@@ -30,7 +30,7 @@ from pyfasm.diagnostics import CompilerDiagnostic, extract_source_line
 from pyfasm.types import (
     TYPE_INT, TYPE_FLOAT, TYPE_COMPLEX, TYPE_STR, TYPE_LIST, TYPE_DICT, TYPE_SET,
     TYPE_TUPLE, TYPE_BOOL, TYPE_PTR, TYPE_VOID, PyFasmType,
-    FloatType, ListType, DictType, SetType, TupleType, InstanceType,
+    FloatType, ListType, DictType, SetType, TupleType, InstanceType, ExceptionType, ExceptionArgsType, OptionalExceptionType, ExceptionArgType,
 )
 
 RESERVED_FASM_KEYWORDS: Set[str] = {
@@ -164,6 +164,8 @@ NATIVE_ERROR_TAGS = {
     "ValueError": 7, "LookupError": 8, "IndexError": 9, "KeyError": 10,
     "ArithmeticError": 11, "OverflowError": 12, "Exception": 13,
     "BaseException": 14, "NotImplementedError": 15,
+    "OSError": 16, "FileNotFoundError": 17, "PermissionError": 18,
+    "NameError": 19, "UnboundLocalError": 20, "AttributeError": 21,
 }
 
 class X64CodeGen:
@@ -197,6 +199,7 @@ class X64CodeGen:
             cname: idx for idx, cname in enumerate(sorted(module.classes.keys()), start=1)
         }
         self._used_vcalls: Set[str] = set()
+        self._container_repr_callbacks: Dict[str, str] = {}
         self.gui_control_id = 1000
         self.gui_edit_id = 100
         self.gui_chip_count = 0
@@ -204,6 +207,14 @@ class X64CodeGen:
         self._np_array_vars: Set[str] = set()
         self._pygame_rect_vars: Set[str] = set()
         self._pygame_global_rect_vars: Set[str] = set()
+        # Establish the protocol representation before generating any caller;
+        # function emission order must not change call binding.
+        for fn in self.module.functions.values():
+            if fn.class_name and fn.ast_node and fn.ast_node.name == '__exit__' and len(fn.args) == 4:
+                for argument, representation in [(fn.args[1], TYPE_INT), (fn.args[2], OptionalExceptionType())]:
+                    object.__setattr__(argument, 'var_type', representation)
+                    if argument.name in fn.local_vars:
+                        object.__setattr__(fn.local_vars[argument.name], 'var_type', representation)
 
     def get_or_create_float(self, val: float) -> str:
         target_bits = struct.pack("<d", float(val))
@@ -293,24 +304,170 @@ class X64CodeGen:
                 cls_name = cls_sym.bases[0] if cls_sym.bases else None
         return None
 
-    def _sort_items_are_str(self, node: ast.AST, node_type: PyFasmType) -> bool:
-        """True when the iterable being sorted is statically known to hold strings."""
+    def _sort_item_type(self, node: ast.AST, node_type: PyFasmType) -> Optional[PyFasmType]:
+        """Infer the item type used by the intentionally bounded native sort ABI."""
         if node_type.is_dict():
-            item_t = getattr(node_type, "key_type", None)
+            item_type = getattr(node_type, "key_type", None)
         else:
-            item_t = getattr(node_type, "element_type", None)
-        if item_t is not None:
-            return item_t.is_str()
-        if isinstance(node, (ast.List, ast.Tuple, ast.Set)) and node.elts:
-            return all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in node.elts)
-        return False
+            item_type = getattr(node_type, "element_type", None)
+        if item_type is None and node_type.is_tuple():
+            item_types = getattr(node_type, "element_types", None) or ()
+            item_type = self._merge_expr_element_types(list(item_types)) if item_types else None
+        if item_type is not None and not item_type.is_generator():
+            return item_type
 
-    @staticmethod
-    def _sort_reverse_requested(call: ast.Call) -> bool:
-        for kw in call.keywords:
-            if kw.arg == "reverse" and isinstance(kw.value, ast.Constant):
-                return bool(kw.value.value)
-        return False
+        generator_function = None
+        if isinstance(node, ast.GeneratorExp):
+            return self._infer_expr_type(node.elt)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            generator_function = self.module.functions.get(node.func.id)
+        elif isinstance(node, ast.Name) and self.current_func and self.current_func.ast_node:
+            # Local generator variables retain their originating function at the source AST.
+            for statement in walk_local_scope(self.current_func.ast_node):
+                value = (statement.value if isinstance(statement, (ast.Assign, ast.AnnAssign)) else None)
+                if (isinstance(statement, ast.Assign) and any(
+                        isinstance(target, ast.Name) and target.id == node.id for target in statement.targets)
+                        or isinstance(statement, ast.AnnAssign) and isinstance(statement.target, ast.Name)
+                        and statement.target.id == node.id):
+                    if isinstance(value, ast.Call) and isinstance(value.func, ast.Name):
+                        candidate = self.module.functions.get(value.func.id)
+                        if candidate and candidate.is_generator:
+                            generator_function = candidate
+                            break
+        if generator_function and generator_function.ast_node:
+            yielded_types = []
+            previous_function = self.current_func
+            self.current_func = generator_function
+            try:
+                for statement in walk_local_scope(generator_function.ast_node):
+                    if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Yield):
+                        if statement.value.value is not None:
+                            yielded_types.append(self._infer_expr_type(statement.value.value))
+                    elif isinstance(statement, ast.Yield) and statement.value is not None:
+                        yielded_types.append(self._infer_expr_type(statement.value))
+            finally:
+                self.current_func = previous_function
+            merged = self._merge_expr_element_types(yielded_types) if yielded_types else None
+            if merged is not None:
+                return merged
+
+        if isinstance(node, (ast.List, ast.Tuple)) and node.elts:
+            return self._merge_expr_element_types([self._infer_expr_type(element) for element in node.elts])
+        return item_type
+
+    def _sort_generator_has_items(self, node: ast.AST) -> Optional[bool]:
+        """Return whether a known generator contains a yield, or None if unresolved."""
+        if isinstance(node, ast.GeneratorExp):
+            return True
+        function = None
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            function = self.module.functions.get(node.func.id)
+        elif isinstance(node, ast.Name) and self.current_func and self.current_func.ast_node:
+            for statement in walk_local_scope(self.current_func.ast_node):
+                if not isinstance(statement, (ast.Assign, ast.AnnAssign)):
+                    continue
+                targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+                if any(isinstance(target, ast.Name) and target.id == node.id for target in targets):
+                    value = statement.value
+                    if isinstance(value, ast.Call) and isinstance(value.func, ast.Name):
+                        function = self.module.functions.get(value.func.id)
+                        if function and function.is_generator:
+                            break
+        if not function or not function.is_generator or not function.ast_node:
+            return None
+        return any(
+            isinstance(statement, ast.Yield)
+            or isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Yield)
+            for statement in walk_local_scope(function.ast_node)
+        )
+
+    def _sort_items_are_str(self, node: ast.AST, node_type: PyFasmType) -> bool:
+        """True when every sorted element has a statically known string representation."""
+        item_type = self._sort_item_type(node, node_type)
+        return item_type is not None and item_type.is_str()
+
+    def _generate_sort_call(self, call: ast.Call, *, in_place: bool) -> None:
+        """Bind supported sorting arguments before consuming or mutating input."""
+        expected = 0 if in_place else 1
+        if len(call.args) != expected or any(isinstance(arg, ast.Starred) for arg in call.args):
+            self._exception_semantics_error(call, "native sorting requires one sorted iterable or no list.sort positional arguments")
+            return
+        for keyword in call.keywords:
+            if keyword.arg == "key":
+                if not (isinstance(keyword.value, ast.Constant) and keyword.value.value is None):
+                    self._exception_semantics_error(keyword.value, "native sorting key callbacks are not implemented; only key=None is supported")
+                    return
+            elif keyword.arg == "reverse":
+                reverse_type = self._infer_expr_type(keyword.value)
+                if (isinstance(keyword.value, ast.Constant) and keyword.value.value is None) or not (reverse_type.is_int() or reverse_type.is_bool()):
+                    self._exception_semantics_error(keyword.value, "native sorting reverse requires a resolved int or bool; custom __index__ is not implemented")
+                    return
+            else:
+                self._exception_semantics_error(call, "native sorting supports only key=None and reverse keywords; keyword unpacking is not implemented")
+                return
+
+        source = call.func.value if in_place else call.args[0]
+        source_type = self._infer_expr_type(source)
+        is_generator = self._is_generator_expr(source)
+        if (in_place and not source_type.is_list()) or (not in_place and not (
+                source_type.is_list() or source_type.is_tuple() or source_type.is_dict() or is_generator)):
+            self._exception_semantics_error(source, "native sorting requires a resolved list (or tuple/dict/generator for sorted)")
+            return
+        item_type = self._sort_item_type(source, source_type)
+        known_empty_literal = isinstance(source, (ast.List, ast.Tuple, ast.Dict)) and not (
+            source.keys if isinstance(source, ast.Dict) else source.elts)
+        known_empty_generator = is_generator and self._sort_generator_has_items(source) is False
+        if item_type is None and not known_empty_literal and not known_empty_generator:
+            self._exception_semantics_error(source, "native sorting requires statically resolved homogeneous int/bool or str items")
+            return
+        if item_type is not None and not (item_type.is_int() or item_type.is_bool() or item_type.is_float() or item_type.is_str()):
+            self._exception_semantics_error(source, "native sorting currently supports int/bool, float or str items; custom comparisons are not implemented")
+            return
+
+        # Slots beyond shadow space survive nested keyword calls and runtime helpers.
+        self.emit("sub rsp, 48", "sorting shadow space, receiver and reverse")
+        self._generate_expr(source)
+        self.emit("mov [rsp + 32], rax", "capture sorting receiver exactly once")
+        self.emit("mov qword [rsp + 40], 0", "default ascending order")
+        for keyword in call.keywords:
+            if keyword.arg == "reverse":
+                self._generate_expr(keyword.value)
+                self.emit("mov [rsp + 40], rax", "evaluate reverse before iteration or mutation")
+
+        self.emit("mov rcx, [rsp + 32]")
+        if not in_place:
+            if is_generator:
+                self.emit("call _pyfasm_gen_to_list")
+                self._emit_native_status_check()
+                self.emit("mov rcx, rax")
+            elif source_type.is_dict():
+                self.emit("call _pyfasm_dict_keys")
+                self.emit("mov rcx, rax")
+            self.emit("call _pyfasm_sort_copy")
+            self.emit("mov [rsp + 32], rax", "retain independently sorted copy")
+            self.emit("mov rcx, rax")
+        ascending = self.new_label("sort_ascending")
+        self.emit("cmp qword [rsp + 40], 0")
+        self.emit(f"je {ascending}")
+        self.emit("call _pyfasm_list_reverse", "reverse first so descending sort remains stable")
+        self.emit_raw(f"{ascending}:")
+        if self._sort_items_are_str(source, source_type):
+            helper = "_pyfasm_list_sort_str"
+        elif item_type is not None and item_type.is_float():
+            helper = "_pyfasm_list_sort_float"
+        else:
+            helper = "_pyfasm_list_sort_int"
+        self.emit(f"call {helper}")
+        done = self.new_label("sort_done")
+        self.emit("cmp qword [rsp + 40], 0")
+        self.emit(f"je {done}")
+        self.emit("mov rcx, [rsp + 32]")
+        self.emit("call _pyfasm_list_reverse")
+        self.emit_raw(f"{done}:")
+        self.emit("mov rax, [rsp + 32]")
+        self.emit("add rsp, 48")
+        if in_place:
+            self.emit("xor eax, eax", "list.sort returns None")
 
     def _record_unresolved(self, sym: str, node: Optional[ast.AST] = None) -> None:
         self.unresolved_symbols.add(sym)
@@ -361,44 +518,290 @@ class X64CodeGen:
             file_path=src_file, lineno=ln,
             col_offset=col + 1 if col is not None else None,
             source_line=extract_source_line(src_file, ln, getattr(self.module, "source_files", None)),
-            hint="Use `bundle --include-runtime` for Python exception propagation and typed handlers.",
+            hint="Use `bundle --include-runtime` for unsupported Python exception semantics.",
         ))
 
-    def _emit_runtime_failure(self, kind: str) -> None:
+    def _emit_runtime_failure(self, kind: str, *, with_message: bool = False) -> None:
         """Fail visibly instead of returning a successful-looking zero value.
 
         This is a terminal native error, not Python exception propagation.
         Align independently of any unfinished expression/call argument staging.
         """
-        label = self.get_or_create_string(f"PyFASM native runtime error: {kind}\n")
-        length = len(f"PyFASM native runtime error: {kind}\n".encode("utf-8"))
+        if not with_message:
+            self.emit("xor r8d, r8d", "terminal unsupported path has no exception-message ABI")
         self.emit("and rsp, -16")
-        self.emit("sub rsp, 64", "terminal error call frame")
+        self.emit("sub rsp, 80", "terminal error call frame")
+        self.emit("mov [rsp + 64], r8", "preserve optional exception message")
+
+        def write_segment(label=None, length=None):
+            if label is not None:
+                self.emit(f"lea rdx, [{label}]")
+                self.emit(f"mov r8d, {length}")
+            # RDX = bytes, R8 = byte count. Keep both across GetStdHandle.
+            self.emit("mov [rsp + 48], rdx")
+            self.emit("mov [rsp + 56], r8")
+            if self.target in ("win64", "dll"):
+                self.emit("mov ecx, -12", "STD_ERROR_HANDLE")
+                self.emit("call [GetStdHandle]")
+                self.emit("mov rcx, rax")
+                self.emit("mov rdx, [rsp + 48]")
+                self.emit("mov r8, [rsp + 56]")
+                self.emit("lea r9, [rsp + 72]")
+                self.emit("mov qword [rsp + 32], 0")
+                self.emit("call [WriteFile]")
+            elif self.target in ("linux", "macos", "apple"):
+                self.emit("mov edi, 2", "stderr")
+                self.emit("mov rsi, [rsp + 48]")
+                self.emit("mov rdx, [rsp + 56]")
+                self.emit(f"mov eax, {1 if self.target == 'linux' else '0x2000004'}")
+                self.emit("syscall")
+
+        prefix = f"PyFASM native runtime error: {kind}"
+        write_segment(self.get_or_create_string(prefix), len(prefix.encode('utf-8')))
+        no_message = self.new_label("terminal_no_message")
+        self.emit("cmp qword [rsp + 64], 0")
+        self.emit(f"je {no_message}")
+        self.emit("mov r10, [rsp + 64]")
+        self.emit("cmp byte [r10], 0")
+        self.emit(f"je {no_message}")
+        write_segment(self.get_or_create_string(": "), 2)
+        self.emit("mov rcx, [rsp + 64]")
+        self.emit("call _pyfasm_str_len")
+        self.emit("mov r8, rax")
+        self.emit("mov rdx, [rsp + 64]")
+        write_segment()
+        self.emit_raw(f"{no_message}:")
+        write_segment(self.get_or_create_string("\n"), 1)
         if self.target in ("win64", "dll"):
-            self.emit("mov ecx, -12", "STD_ERROR_HANDLE")
-            self.emit("call [GetStdHandle]")
-            self.emit("mov rcx, rax")
-            self.emit(f"lea rdx, [{label}]")
-            self.emit(f"mov r8d, {length}")
-            self.emit("lea r9, [rsp + 48]", "bytes written")
-            self.emit("mov qword [rsp + 32], 0")
-            self.emit("call [WriteFile]")
             self.emit("mov ecx, 1")
             self.emit("call [ExitProcess]")
         elif self.target in ("linux", "macos", "apple"):
-            self.emit("mov edi, 2", "stderr")
-            self.emit(f"lea rsi, [{label}]")
-            self.emit(f"mov edx, {length}")
-            self.emit(f"mov eax, {1 if self.target == 'linux' else '0x2000004'}")
-            self.emit("syscall")
             self.emit("mov edi, 1")
             self.emit(f"mov eax, {60 if self.target == 'linux' else '0x2000001'}")
             self.emit("syscall")
         self.emit("ud2", "terminal error must never resume")
 
-    def _emit_exception_transfer(self, kind: str) -> None:
+    def _emit_exception_transfer(self, kind: str, message: bool = False, with_object: bool = False) -> None:
+        if not message:
+            self.emit("xor r8d, r8d", "no explicit exception message")
         self.emit(f"mov edx, {NATIVE_ERROR_TAGS[kind]}", f"native {kind} status")
+        if with_object:
+            self._emit_new_exception_object()
+        else:
+            self.emit("xor r9d, r9d", "implicit error has no Python-compatible object yet")
         self._forward_native_error()
+
+    def _emit_implicit_exception(self, kind: str, message: Optional[str] = None) -> None:
+        """Raise a runtime error whose complete empty/single-string args are known."""
+        if message is not None:
+            self._emit_string_pointer("r8", message)
+        self._emit_exception_transfer(kind, message=message is not None, with_object=True)
+
+    def _zero_division_message(self, op: ast.operator, floating: bool) -> str:
+        if self.py_version >= (3, 15):
+            return "division by zero"
+        if floating:
+            if isinstance(op, ast.Mod):
+                return "float modulo"
+            if isinstance(op, ast.FloorDiv):
+                return "float floor division by zero"
+            return "float division by zero"
+        if isinstance(op, ast.Mod):
+            return "integer modulo by zero"
+        if isinstance(op, ast.FloorDiv):
+            return "integer division or modulo by zero"
+        return "division by zero"
+
+    def _emit_new_exception_object(self) -> None:
+        """EDX tag/R8 optional message -> stable heap object in RAX and R9."""
+        self.emit("sub rsp, 64", "exception allocation frame")
+        self.emit("mov [rsp + 32], edx")
+        self.emit("mov [rsp + 40], r8")
+        self.emit("mov ecx, 48")
+        self.emit("call _pyfasm_alloc")
+        self.emit("mov edx, [rsp + 32]")
+        self.emit("mov r8, [rsp + 40]")
+        self.emit("add rsp, 64")
+        self.emit("mov [rax], rdx", "exception tag")
+        self.emit("mov [rax + 8], r8", "optional original string")
+        self.emit("xor r10d, r10d")
+        self.emit("test r8, r8")
+        self.emit("setnz r10b")
+        self.emit("mov [rax + 16], r10", "embedded args tuple length")
+        self.emit("lea r10, [rax + 32]")
+        self.emit("mov [rax + 24], r10", "boxed string arg")
+        self.emit("mov qword [rax + 32], 3", "explicit str tag")
+        self.emit("mov [rax + 40], r8")
+        self.emit("mov r9, rax", "error ABI object identity")
+
+    def _exception_arg_tag(self, expr: ast.AST) -> Optional[int]:
+        if isinstance(expr, ast.Constant) and expr.value is None:
+            return 0
+        if isinstance(expr, (ast.Constant, ast.UnaryOp)):
+            try:
+                literal = ast.literal_eval(expr)
+            except (ValueError, TypeError):
+                literal = None
+            if isinstance(literal, int) and not -(1 << 63) <= literal < (1 << 63):
+                return None
+        value_type = self._infer_expr_type(expr)
+        if isinstance(value_type, ExceptionArgType):
+            return -1  # Copy an already tagged scalar, without losing its type.
+        if self._is_ambiguous_dynamic_expr(expr):
+            return None
+        if value_type.is_bool():
+            return 2
+        if value_type.is_int():
+            return 1
+        if value_type.is_str():
+            return 3
+        return None
+
+    def _emit_boxed_exception_arg(self, expr: ast.expr) -> None:
+        if isinstance(self._infer_expr_type(expr), ExceptionArgType):
+            self._generate_expr(expr)
+            return
+        tag = self._exception_arg_tag(expr)
+        if tag is None:
+            self._exception_semantics_error(expr, "This operation requires a supported scalar exception argument")
+            return
+        self._generate_expr(expr)
+        self.emit("sub rsp, 48")
+        self.emit("mov [rsp + 32], rax")
+        self.emit("mov ecx, 16")
+        self.emit("call _pyfasm_alloc")
+        self.emit(f"mov qword [rax], {tag}")
+        self.emit("mov r10, [rsp + 32]")
+        self.emit("mov [rax + 8], r10")
+        self.emit("add rsp, 48")
+
+    def _emit_exception_constructor(self, kind: str, args: List[ast.expr], node: ast.AST) -> None:
+        if self.target not in ('win64', 'dll'):
+            self._exception_semantics_error(node, "Native scalar exception payloads currently require Windows x64")
+            return
+        tags = [self._exception_arg_tag(arg) for arg in args]
+        if any(tag is None for tag in tags):
+            self._exception_semantics_error(node, "Native exception args support resolved int64/bool/str, literal None and existing scalar args; other payloads are not implemented")
+            return
+        os_error = kind in ('OSError', 'FileNotFoundError', 'PermissionError')
+        if os_error and len(args) > 1:
+            if (len(args) not in (2, 3) or tags[0] not in (1, 2) or tags[1] != 3
+                    or (len(args) == 3 and tags[2] not in (0, 3))):
+                self._exception_semantics_error(node, "Native OSError fields require int64 errno, str strerror and an optional str/literal None filename; winerror and filename2 constructors are not implemented")
+                return
+            if kind == 'OSError':
+                try:
+                    number = ast.literal_eval(args[0])
+                except (ValueError, TypeError):
+                    number = None
+                if number not in (1, 2, 13):
+                    self._exception_semantics_error(node, "Native OSError automatic subclass selection currently requires literal errno 1, 2 or 13")
+                    return
+                kind = 'FileNotFoundError' if number == 2 else 'PermissionError'
+        frame_size = ((max(48, 32 + 16 * len(args)) + 15) // 16) * 16
+        self.emit(f"sub rsp, {frame_size}", "stage exception args in source order")
+        for index, (arg, tag) in enumerate(zip(args, tags)):
+            self._generate_expr(arg)
+            offset = 32 + index * 16
+            if tag == -1:
+                self.emit("mov r10, [rax]")
+                self.emit("mov rax, [rax + 8]")
+                self.emit(f"mov [rsp + {offset}], r10")
+            else:
+                self.emit(f"mov qword [rsp + {offset}], {tag}")
+            self.emit(f"mov [rsp + {offset + 8}], rax")
+        self._emit_exception_from_staged_args(kind, tags, frame_size)
+
+    def _emit_exception_from_staged_args(self, kind: str, tags: List[int], frame_size: int) -> None:
+        """Consume source-ordered (tag,value) pairs at RSP+32 and return an object."""
+        os_error = kind in ('OSError', 'FileNotFoundError', 'PermissionError')
+        fields = os_error and len(tags) > 1
+        argc = 2 if fields and len(tags) == 3 and tags[2] == 3 else len(tags)
+        trailer = 24 + 24 * argc
+        self.emit(f"mov ecx, {trailer + (88 if os_error else 0)}")
+        self.emit("call _pyfasm_alloc")
+        self.emit(f"mov qword [rax], {NATIVE_ERROR_TAGS[kind]}")
+        self.emit("mov qword [rax + 8], 0")
+        self.emit(f"mov qword [rax + 16], {argc}")
+        for index in range(argc):
+            pair = 24 + 8 * argc + 16 * index
+            self.emit(f"lea r10, [rax + {pair}]")
+            self.emit(f"mov [rax + {24 + 8 * index}], r10")
+            self.emit(f"mov r10, [rsp + {32 + 16 * index}]")
+            self.emit(f"mov [rax + {pair}], r10")
+            self.emit(f"mov r10, [rsp + {40 + 16 * index}]")
+            self.emit(f"mov [rax + {pair + 8}], r10")
+        if os_error:
+            # Five boxed fields followed by a flag selecting OSError str formatting.
+            for offset in range(0, 88, 8):
+                self.emit(f"mov qword [rax + {trailer + offset}], 0")
+            if fields:
+                for index in range(len(tags)):
+                    self.emit(f"mov r10, [rsp + {32 + 16 * index}]")
+                    self.emit(f"mov [rax + {trailer + 16 * index}], r10")
+                    self.emit(f"mov r10, [rsp + {40 + 16 * index}]")
+                    self.emit(f"mov [rax + {trailer + 16 * index + 8}], r10")
+                self.emit(f"mov qword [rax + {trailer + 80}], 1")
+        self.emit("mov [rsp + 32], rax", "all arguments now owned by the exception")
+        self.emit("mov rcx, rax")
+        self.emit("xor edx, edx")
+        self.emit("call _pyfasm_exception_payload_text")
+        self.emit("mov r8, rax")
+        self.emit("mov r9, [rsp + 32]")
+        self.emit("mov [r9 + 8], rax", "stable terminal message")
+        self.emit("mov rax, r9")
+        self.emit("xor edx, edx")
+        self.emit(f"add rsp, {frame_size}")
+
+    def _emit_exception_text(self, is_repr: bool) -> None:
+        """RAX exception pointer -> string, using explicitly tagged scalar args."""
+        if self.target not in ('win64', 'dll'):
+            self._exception_semantics_error(self.current_func.ast_node, "Native exception text conversion is currently implemented only for Windows x64")
+            return
+        not_none, done = self.new_label("exception_text_not_none"), self.new_label("exception_text_done")
+        self.emit("test rax, rax")
+        self.emit(f"jnz {not_none}")
+        self._emit_string_pointer("rax", "None")
+        self.emit(f"jmp {done}")
+        self.emit_raw(f"{not_none}:")
+        self.emit("sub rsp, 64")
+        self.emit("mov [rsp + 32], rax")
+        self.emit("mov rcx, rax")
+        self.emit(f"mov edx, {int(is_repr)}")
+        self.emit("call _pyfasm_exception_payload_text")
+        if is_repr:
+            # repr(Exception(a, b)) has comma-separated arguments, without
+            # the outer tuple parentheses or the singleton trailing comma.
+            self.emit("mov rcx, [rsp + 32]")
+            self.emit("cmp qword [rcx + 16], 2")
+            single = self.new_label('exception_repr_single')
+            self.emit(f"jb {single}")
+            self.emit("mov [rsp + 48], rax")
+            self.emit("mov rcx, rax")
+            self.emit("call _pyfasm_str_len")
+            self.emit("mov rcx, [rsp + 48]")
+            self.emit("mov byte [rcx + rax - 1], 0", "strip tuple closing parenthesis from fresh text")
+            self.emit("lea rax, [rcx + 1]")
+            self.emit_raw(f"{single}:")
+            self.emit("mov [rsp + 40], rax")
+            self.emit("mov r10, [rsp + 32]")
+            name_ready = self.new_label("exception_repr_name")
+            for kind, tag in NATIVE_ERROR_TAGS.items():
+                next_kind = self.new_label("exception_repr_next")
+                self.emit(f"cmp qword [r10], {tag}")
+                self.emit(f"jne {next_kind}")
+                self.emit(f"lea rcx, [{self.get_or_create_string(kind + '(')}]")
+                self.emit(f"jmp {name_ready}")
+                self.emit_raw(f"{next_kind}:")
+            self.emit(f"lea rcx, [{self.get_or_create_string('Exception(')}]")
+            self.emit_raw(f"{name_ready}:")
+            self.emit("mov rdx, [rsp + 40]")
+            self.emit("call _pyfasm_str_concat")
+            self.emit("mov rcx, rax")
+            self.emit(f"lea rdx, [{self.get_or_create_string(')')}]")
+            self.emit("call _pyfasm_str_concat")
+        self.emit("add rsp, 64")
+        self.emit_raw(f"{done}:")
 
     def _forward_native_error(self) -> None:
         if self.try_stack:
@@ -424,20 +827,85 @@ class X64CodeGen:
         self.emit("call r10")
         self._emit_native_status_check()
 
+    def _emit_custom_iterator_step(self, target: str, exhausted: str) -> None:
+        """Consume StopIteration at the iterator boundary, forward other errors."""
+        self.emit("sub rsp, 32", "iterator call shadow space")
+        # Bypass emit's unconditional status check: this boundary must inspect
+        # StopIteration before applying the normal generated-call error path.
+        self._emit_context_sync()
+        self.emit_raw(f"    call {target}")
+        self.emit("add rsp, 32")
+        yielded = self.new_label("custom_iterator_yielded")
+        other_error = self.new_label("custom_iterator_error")
+        self.emit("test edx, edx")
+        self.emit(f"jz {yielded}")
+        self.emit(f"cmp edx, {NATIVE_ERROR_TAGS['StopIteration']}")
+        self.emit(f"jne {other_error}")
+        self.emit("xor edx, edx", "iterator exhaustion consumed by for/next default")
+        self.emit(f"jmp {exhausted}")
+        self.emit_raw(f"{other_error}:")
+        self._forward_native_error()
+        self.emit_raw(f"{yielded}:")
+
     def _prepare_exception_slots(self, fn: FunctionSymbol) -> None:
         """Reserve per-invocation RBP slots for local exception stack snapshots."""
+        self.current_func = fn
+        self._prepare_context_exit(fn)
         base = max([v.stack_offset for v in fn.local_vars.values()]
                    + [a.stack_offset for a in fn.args] + [0])
+        if fn.name in self.module.classes:
+            base = max(base, 40, (len(fn.args) + 1) * 8)
         nodes = [n for n in walk_local_scope(fn.ast_node) if isinstance(n, ast.Try)] if fn.ast_node else []
-        self._exception_slots = {id(node): base + index * 16 + 8 for index, node in enumerate(nodes)}
-        return_base = base + len(nodes) * 16
+        self._exception_slots = {id(node): base + index * 32 + 8 for index, node in enumerate(nodes)}
+        with_nodes = [n for n in walk_local_scope(fn.ast_node) if isinstance(n, ast.withitem)] if fn.ast_node else []
+        with_base = base + len(nodes) * 32
+        self._with_slots = {id(node): with_base + index * 48 + 8 for index, node in enumerate(with_nodes)}
+        return_base = with_base + len(with_nodes) * 48
         returns = [n for n in walk_local_scope(fn.ast_node) if isinstance(n, ast.Return)] if fn.ast_node else []
         self._return_slots = {id(node): return_base + (index + 1) * 8 for index, node in enumerate(returns)}
-        self._exception_scratch_end = return_base + len(returns) * 8
+        self._assignment_slot = return_base + (len(returns) + 1) * 8
+        self._inherited_exception_slot = self._assignment_slot + 8
+        self._exception_scratch_end = self._inherited_exception_slot
+        self._context_ready = False
+        self._exception_target_names = set()
+        if fn.ast_node:
+            for node in walk_local_scope(fn.ast_node):
+                if isinstance(node, ast.ExceptHandler) and node.name:
+                    if getattr(node, '_pyfasm_captured_target', False):
+                        self._exception_semantics_error(node, "Native except targets captured by closures are not implemented")
+                    var = fn.local_vars.get(node.name)
+                    if var is None or node.name in {arg.name for arg in fn.args}:
+                        self._exception_semantics_error(node, "Native except targets must be ordinary local variables, not parameters, globals or nonlocals")
+                    else:
+                        self._exception_target_names.add(node.name)
+                        object.__setattr__(var, 'var_type', ExceptionType())
         self.try_stack = []
         self._active_exception_slots = []
         self._cleanup_stack = []
         self.loop_stack = []
+
+    def _prepare_context_exit(self, fn: FunctionSymbol) -> None:
+        """Declare and validate the deliberately limited native exit protocol."""
+        if not (fn.class_name and fn.ast_node and fn.ast_node.name == '__exit__' and len(fn.args) == 4):
+            return
+        type_name, _, traceback_name = [arg.name for arg in fn.args[1:]]
+        nodes = list(walk_local_scope(fn.ast_node))
+        parents = {id(child): node for node in nodes for child in ast.iter_child_nodes(node)}
+        for node in nodes:
+            if not isinstance(node, ast.Name) or node.id not in (type_name, traceback_name):
+                continue
+            if node.id == traceback_name:
+                if isinstance(node.ctx, ast.Load):
+                    self._exception_semantics_error(node, "Native __exit__ traceback inspection is not implemented")
+                continue
+            parent = parents.get(id(node))
+            if not (isinstance(node.ctx, ast.Load) and isinstance(parent, ast.Compare)
+                    and len(parent.ops) == 1 and isinstance(parent.ops[0], (ast.Is, ast.IsNot, ast.Eq, ast.NotEq))
+                    and all((isinstance(value, ast.Name) and value.id == type_name)
+                            or (isinstance(value, ast.Constant) and value.value is None)
+                            or self._builtin_exception_name(value)
+                            for value in [parent.left] + parent.comparators)):
+                self._exception_semantics_error(node, "Native __exit__ exception types support only direct identity/equality comparisons with None or supported builtin exception classes")
 
     def _builtin_exception_name(self, node: ast.AST) -> Optional[str]:
         if not isinstance(node, ast.Name) or node.id not in NATIVE_ERROR_TAGS:
@@ -469,6 +937,8 @@ class X64CodeGen:
             "ArithmeticError": ("ArithmeticError", "ZeroDivisionError", "OverflowError"),
             "LookupError": ("LookupError", "IndexError", "KeyError"),
             "RuntimeError": ("RuntimeError", "NotImplementedError"),
+            "OSError": ("OSError", "FileNotFoundError", "PermissionError"),
+            "NameError": ("NameError", "UnboundLocalError"),
         }
         return {NATIVE_ERROR_TAGS[item] for item in hierarchy.get(name, (name,))}
 
@@ -490,8 +960,13 @@ class X64CodeGen:
                 self._active_exception_slots = frame['active'][:]
                 self.loop_stack = frame['loops'][:]
                 self.emit(f"mov rsp, [rbp - {frame['snapshot']}]", "unwind before finally control transfer")
-                for statement in frame['body']:
-                    self._generate_statement(statement)
+                if frame.get('kind') == 'with':
+                    self._emit_with_exit(frame)
+                elif frame.get('kind') == 'except_name':
+                    self.emit(f"mov qword [rbp - {frame['slot']}], 0", "delete except target")
+                else:
+                    for statement in frame['body']:
+                        self._generate_statement(statement)
         finally:
             self._cleanup_stack, self.try_stack, self._active_exception_slots, self.loop_stack = original
 
@@ -521,14 +996,38 @@ class X64CodeGen:
         return f"._{prefix}_{self._label_counter}"
 
     def emit(self, instruction: str, comment: str = "") -> None:
+        if instruction.startswith('call ') and not instruction.startswith('call _pyfasm_context_'):
+            self._emit_context_sync()
         if comment:
             self.lines.append(f"    {instruction:<32} ; {comment}")
         else:
             self.lines.append(f"    {instruction}")
         if self.current_func and instruction.startswith("call "):
             target = instruction[5:].strip()
-            if target in self._native_labels or target.startswith("_pyfasm_vcall_"):
+            if (target in self._native_labels or target.startswith("_pyfasm_vcall_")
+                    or (self.target in ('win64', 'dll') and target in (
+                        '_pyfasm_map', '_pyfasm_filter', '_pyfasm_functools_reduce'))
+                    or target == '_pyfasm_list_to_str_with_checked'):
                 self._emit_native_status_check()
+
+    def _emit_context_sync(self, *, inherited: bool = False) -> None:
+        """Publish the lexical context before calls, preserving their complete ABI."""
+        if not (self.current_func and self.target in ('win64', 'dll')
+                and getattr(self, '_context_ready', False)):
+            return
+        self.emit_raw('    push r11')
+        if self._active_exception_slots and not inherited:
+            self.emit_raw(f'    lea r11, [rbp - {self._active_exception_slots[-1]}]')
+        else:
+            self.emit_raw(f'    mov r11, [rbp - {self._inherited_exception_slot}]')
+        self.emit_raw('    call _pyfasm_context_set')
+        self.emit_raw('    pop r11')
+
+    def _emit_context_capture(self) -> None:
+        if self.target in ('win64', 'dll'):
+            self.emit_raw('    call _pyfasm_context_get')
+            self.emit_raw(f'    mov [rbp - {self._inherited_exception_slot}], r11')
+        self._context_ready = True
 
     def emit_raw(self, line: str) -> None:
         self.lines.append(line)
@@ -796,7 +1295,7 @@ class X64CodeGen:
         return f"_pyfasm_vcall_{safe_asm_label(method_name)}"
 
     def _emit_vcall_trampolines(self) -> None:
-        if not self._used_vcalls:
+        if not self._used_vcalls and not self._container_repr_callbacks:
             return
         self.emit_raw("; ============================================================")
         self.emit_raw("; Polymorphic Class VCall Trampolines")
@@ -867,6 +1366,30 @@ class X64CodeGen:
             self.emit("xor edx, edx", "successful dispatch fallback")
             self.emit("ret")
             self.emit_raw("")
+
+        for callback, target in sorted(self._container_repr_callbacks.items()):
+            self.emit_raw(f"{callback}:")
+            self.emit("push rbp")
+            self.emit("mov rbp, rsp")
+            self.emit("sub rsp, 32", "container repr callback shadow space")
+            self.emit(f"call {target}", "dispatch user __repr__")
+            self.emit("add rsp, 32")
+            self.emit("mov rsp, rbp")
+            self.emit("pop rbp")
+            self.emit("ret")
+            self.emit_raw("")
+
+    def _container_repr_callback(self, value_type: Optional[PyFasmType]) -> Optional[str]:
+        """Return a checked repr thunk for a statically known native class value."""
+        if not isinstance(value_type, InstanceType) or not value_type.class_name:
+            return None
+        method = self.resolve_class_method(value_type.class_name, "__repr__")
+        if not method:
+            return None
+        label = f"_pyfasm_container_repr_{safe_asm_label(value_type.class_name)}"
+        self._container_repr_callbacks[label] = self._method_call_target(
+            value_type.class_name, "__repr__", method)
+        return label
 
     def _desugar_str_format(self, fmt_str: str, args: List[ast.expr]) -> List[ast.AST]:
         parts: List[ast.AST] = []
@@ -1023,6 +1546,19 @@ class X64CodeGen:
         # hold signed integer values. Convert after binding positional/keyword/
         # default arguments, before passing them through the native ABI.
         for idx, argument in enumerate(final_args):
+            none_value = isinstance(argument, ast.Constant) and argument.value is None
+            if (argument is not None and target_fn.class_name and target_fn.ast_node
+                    and target_fn.ast_node.name == '__exit__' and len(target_fn.args) == 4
+                    and formal_args[idx].name == target_fn.args[1].name and not none_value):
+                kind = self._builtin_exception_name(argument)
+                if kind:
+                    final_args[idx] = ast.copy_location(ast.Constant(value=NATIVE_ERROR_TAGS[kind]), argument)
+                else:
+                    self._exception_semantics_error(call, "Native direct __exit__ type arguments require None or a supported builtin exception class")
+            if argument is not None and (
+                    isinstance(self._infer_expr_type(argument), ExceptionType) != isinstance(formal_args[idx].var_type, ExceptionType)
+                    and not (none_value and isinstance(formal_args[idx].var_type, OptionalExceptionType))):
+                self._exception_semantics_error(call, "Native exception arguments require an Exception or BaseException parameter annotation")
             if argument is not None and formal_args[idx].var_type.is_float():
                 actual_type = self._infer_expr_type(argument)
                 if actual_type.is_int() or actual_type.is_bool():
@@ -1306,6 +1842,15 @@ class X64CodeGen:
 
     def _emit_truthy_check(self, expr: ast.AST, lbl_false: str) -> None:
         """Evaluate `expr` and jump to `lbl_false` when falsy per Python semantics."""
+        if isinstance(self._infer_expr_type(expr), ExceptionArgType):
+            self._generate_expr(expr)
+            self.emit("mov rcx, rax")
+            self.emit("sub rsp, 32")
+            self.emit("call _pyfasm_exception_arg_bool")
+            self.emit("add rsp, 32")
+            self.emit("test rax, rax")
+            self.emit(f"jz {lbl_false}")
+            return
         cls_name = self.resolve_instance_class(expr)
         if cls_name:
             bool_m = self.resolve_class_method(cls_name, "__bool__")
@@ -1418,6 +1963,8 @@ class X64CodeGen:
         return "_pyfasm_print_list"
 
     def _select_win64_tuple_printer(self, tup_t: PyFasmType) -> str:
+        if isinstance(tup_t, ExceptionArgsType):
+            return "_pyfasm_exception_args_print"
         elem_t = getattr(tup_t, "element_type", None)
         if elem_t is None:
             return "_pyfasm_print_tuple"
@@ -1434,6 +1981,8 @@ class X64CodeGen:
         return "_pyfasm_print_tuple"
 
     def _select_win64_elem_to_str(self, elem_t: Optional[PyFasmType]) -> str:
+        if isinstance(elem_t, ExceptionArgType):
+            return "_pyfasm_exception_arg_repr"
         if elem_t is None:
             return "_pyfasm_auto_to_repr"
         if elem_t.is_str():
@@ -1478,6 +2027,8 @@ class X64CodeGen:
         return "_pyfasm_list_to_str"
 
     def _select_win64_tuple_to_str(self, tup_t: PyFasmType) -> str:
+        if isinstance(tup_t, ExceptionArgsType):
+            return "_pyfasm_exception_args_text"
         elem_t = getattr(tup_t, "element_type", None)
         if elem_t is None:
             return "_pyfasm_tuple_to_str"
@@ -1529,6 +2080,15 @@ class X64CodeGen:
 
         part_type = self._infer_expr_type(expr)
         self._generate_expr(expr)
+        if isinstance(part_type, ExceptionArgType):
+            self.emit("mov rcx, rax")
+            self.emit("sub rsp, 32")
+            self.emit(f"call _pyfasm_exception_arg_{'repr' if is_repr else 'str'}")
+            self.emit("add rsp, 32")
+            return
+        if isinstance(part_type, ExceptionType):
+            self._emit_exception_text(is_repr)
+            return
         if (
             part_type.is_str()
             or isinstance(expr, ast.JoinedStr)
@@ -2166,7 +2726,6 @@ class X64CodeGen:
                 gval = 0
             lines.append(f"    {safe_global_label(gname)} dq {gval}")
 
-        lines.append("    _pyfasm_stop_iter dq 0")
         lines.append("    align 8")
         lines.append("    _pyfasm_attr_table:")
         for cid_val, slbl, off_val in attr_rows:
@@ -2175,18 +2734,19 @@ class X64CodeGen:
         return "\n".join(lines)
 
     def _get_runtime_code(self) -> str:
+        from pyfasm.runtime_callback_checks import add_checked_list_repr_runtime
         if self.target in ("win64", "dll"):
             from pyfasm.runtime_win64 import get_win64_runtime_code
-            return get_win64_runtime_code(features=self.features)
+            return add_checked_list_repr_runtime(get_win64_runtime_code(features=self.features))
         elif self.target == "linux":
             from pyfasm.runtime_linux import get_linux_runtime_code
-            return get_linux_runtime_code()
+            return add_checked_list_repr_runtime(get_linux_runtime_code())
         elif self.target in ("macos", "apple"):
             from pyfasm.runtime_macos import get_macos_runtime_code
-            return get_macos_runtime_code()
+            return add_checked_list_repr_runtime(get_macos_runtime_code())
         else:
             from pyfasm.runtime_myos import get_myos_runtime_code
-            return get_myos_runtime_code()
+            return add_checked_list_repr_runtime(get_myos_runtime_code())
 
     def _get_entry_point(self) -> str:
         lines = []
@@ -2289,7 +2849,7 @@ class X64CodeGen:
             next_kind = self.new_label("next_native_error")
             self.emit(f"cmp edx, {tag}")
             self.emit(f"jne {next_kind}")
-            self._emit_runtime_failure(kind)
+            self._emit_runtime_failure(kind, with_message=True)
             self.emit_raw(f"{next_kind}:")
         self._emit_runtime_failure("unknown native exception status")
 
@@ -2570,14 +3130,17 @@ include 'functions.inc'
         # Generate Function Body into temporary buffer to detect modified callee-saved registers
         saved_lines = self.lines
         self.lines = []
+        self._context_ready = True
         if fn.name in self.module.classes:
             self._generate_constructor_body(self.module.classes[fn.name])
         elif fn.ast_node:
+            for name in self._exception_target_names:
+                self.emit(f"mov qword [rbp - {fn.local_vars[name].stack_offset}], 0", "unbound exception target")
             for stmt in fn.ast_node.body:
                 self._generate_statement(stmt)
 
-        if fn.name == "main":
-            self.emit("xor eax, eax", "default return 0 for main")
+        if fn.name not in self.module.classes:
+            self.emit("xor eax, eax", "implicit return None / main success")
         body_lines = self.lines
         self.lines = saved_lines
 
@@ -2629,6 +3192,7 @@ include 'functions.inc'
         self.emit(f"sub rsp, {total_stack}", "frame + shadow space")
         for reg, off in save_offsets:
             self.emit(f"mov [rbp - {off}], {reg}", f"save callee-saved {reg}")
+        self._emit_context_capture()
 
         # Spill arguments to their local stack slots
         arg_regs = ["rcx", "rdx", "r8", "r9"]
@@ -2641,20 +3205,16 @@ include 'functions.inc'
                 self.emit(f"mov rax, [rbp + {caller_offset}]")
                 self.emit(f"mov [rbp - {arg.stack_offset}], rax", f"arg {arg.name}")
 
+        for var in fn.local_vars.values():
+            if isinstance(var.var_type, ExceptionType) and not var.is_arg:
+                self.emit(f"mov qword [rbp - {var.stack_offset}], 0", "initialize exception reference as unbound")
         self.lines.extend(body_lines)
 
         # Epilog
         self.emit_raw(f".epilog_{safe_asm_label(fn.name)}:")
         self.emit("xor edx, edx", "generated-call success status")
         self.emit_raw(f".error_epilog_{safe_asm_label(fn.name)}:")
-        if getattr(fn.ast_node, "name", None) == "__next__":
-            not_exhausted = self.new_label("next_not_exhausted")
-            self.emit(f"cmp edx, {NATIVE_ERROR_TAGS['StopIteration']}")
-            self.emit(f"jne {not_exhausted}")
-            self.emit("mov qword [_pyfasm_stop_iter], 1", "exhaust only after iterator cleanup")
-            self.emit("xor eax, eax")
-            self.emit("xor edx, edx")
-            self.emit_raw(f"{not_exhausted}:")
+        self._emit_context_sync(inherited=True)
         for reg, off in reversed(save_offsets):
             self.emit(f"mov {reg}, [rbp - {off}]", f"restore callee-saved {reg}")
         self.emit("mov rsp, rbp")
@@ -2729,6 +3289,7 @@ include 'functions.inc'
         self.emit(f"sub rsp, {max(fn.stack_size, self._exception_scratch_end) + 32}")
         self.emit("and rsp, -16")
         self.emit("mov r15, rcx", "save generator object ptr in R15")
+        self._emit_context_capture()
 
         yield_count = sum(1 for node in walk_local_scope(fn.ast_node) if isinstance(node, (ast.Yield, ast.YieldFrom)))
         self.emit("mov rax, [r15]", "read current state")
@@ -2756,6 +3317,18 @@ include 'functions.inc'
         self.emit_raw(f".{fn_lbl}_yield_exit:")
         self.emit("xor edx, edx", "successful generator step")
         self.emit_raw(f".error_epilog_{fn_lbl}:")
+        closed = self.new_label("generator_status_ready")
+        self.emit("test edx, edx")
+        self.emit(f"jz {closed}")
+        self.emit("mov qword [r15], -1", "an escaping error closes the generator")
+        self.emit("mov qword [r15 + 16], 1")
+        self.emit(f"cmp edx, {NATIVE_ERROR_TAGS['StopIteration']}")
+        self.emit(f"jne {closed}")
+        self.emit(f"mov edx, {NATIVE_ERROR_TAGS['RuntimeError']}", "PEP 479: escaped StopIteration")
+        self.emit(f"lea r8, [{self.get_or_create_string('generator raised StopIteration')}]")
+        self._emit_new_exception_object()
+        self.emit_raw(f"{closed}:")
+        self._emit_context_sync(inherited=True)
         self.emit("mov rsp, rbp")
         self.emit("pop r15")
         self.emit("pop r14")
@@ -2804,7 +3377,54 @@ include 'functions.inc'
             self.emit(f"jmp .epilog_{fn_lbl}")
 
     def _generate_statement(self, stmt: ast.stmt) -> None:
+        payload_types = (ExceptionArgType, ExceptionArgsType)
+        if isinstance(stmt, ast.Delete) and any(isinstance(self._infer_expr_type(target), payload_types) for target in stmt.targets):
+            self._exception_semantics_error(stmt, "Deleting a native tagged exception payload reference is not implemented")
+            return
+        if isinstance(stmt, ast.AugAssign) and isinstance(self._infer_expr_type(stmt.target), payload_types):
+            self._exception_semantics_error(stmt, "Augmented assignment of tagged exception payloads is not implemented")
+            return
+        if isinstance(stmt, ast.For) and isinstance(self._infer_expr_type(stmt.iter), ExceptionArgsType):
+            if not isinstance(stmt.target, ast.Name) or stmt.target.id not in self.current_func.local_vars:
+                self._exception_semantics_error(stmt, "Native exception args iteration requires an ordinary local target")
+                return
+            object.__setattr__(self.current_func.local_vars[stmt.target.id], 'var_type', ExceptionArgType())
+        elif isinstance(stmt, ast.For) and isinstance(self._infer_expr_type(stmt.target), payload_types):
+            self._exception_semantics_error(stmt, "Tagged exception payload targets cannot be reused with another iterator representation")
+            return
+        if isinstance(stmt, ast.With) and any(item.optional_vars is not None and isinstance(self._infer_expr_type(item.optional_vars), payload_types) for item in stmt.items):
+            self._exception_semantics_error(stmt, "Context targets cannot overwrite a tagged exception payload representation")
+            return
+        if isinstance(stmt, (ast.Return, ast.Yield)) and getattr(stmt, 'value', None) is not None:
+            if isinstance(self._infer_expr_type(stmt.value), payload_types):
+                self._exception_semantics_error(stmt, "Returning native tagged exception payloads is not implemented")
+                return
+        if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+            value_type = self._infer_expr_type(stmt.value)
+            payload_targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+            for target in payload_targets:
+                if isinstance(value_type, payload_types) and (not isinstance(target, ast.Name) or target.id not in self.current_func.local_vars):
+                    self._exception_semantics_error(target, "Tagged exception payloads can be stored only in ordinary local variables")
+                    return
+                if isinstance(self._infer_expr_type(target), payload_types) and type(value_type) is not type(self._infer_expr_type(target)):
+                    self._exception_semantics_error(target, "Tagged exception payloads cannot be rebound to another representation")
+                    return
+        targets = []
+        if isinstance(stmt, ast.For):
+            targets = [stmt.target]
+        elif isinstance(stmt, ast.With):
+            targets = [item.optional_vars for item in stmt.items if item.optional_vars is not None]
+        for target in targets:
+            if any(isinstance(node, ast.Name) and node.id in self.current_func.local_vars
+                   and isinstance(self.current_func.local_vars[node.id].var_type, ExceptionType)
+                   for node in ast.walk(target)):
+                self._exception_semantics_error(target, "Native exception references cannot be used as loop or context assignment targets")
+                return
         if isinstance(stmt, ast.Return):
+            if stmt.value and isinstance(self._infer_expr_type(stmt.value), OptionalExceptionType):
+                self._exception_semantics_error(stmt, "Returning a nullable native exception reference is not implemented")
+            if stmt.value and isinstance(self._infer_expr_type(stmt.value), ExceptionType) and not isinstance(self.current_func.return_type, ExceptionType):
+                self._exception_semantics_error(stmt, "Returning a native exception object requires an Exception or BaseException return annotation")
             if stmt.value:
                 self._generate_expr(stmt.value)
             else:
@@ -2817,6 +3437,23 @@ include 'functions.inc'
             self._emit_func_exit()
 
         elif isinstance(stmt, ast.Assign):
+            value_type = self._infer_expr_type(stmt.value)
+            for target in stmt.targets:
+                if isinstance(value_type, ExceptionType) and (
+                        not isinstance(target, ast.Name) or target.id not in self.current_func.local_vars):
+                    self._exception_semantics_error(target, "Native exception references can currently be stored only in ordinary local variables")
+                    return
+                if isinstance(target, ast.Attribute) and isinstance(self._infer_expr_type(target.value), ExceptionType):
+                    self._exception_semantics_error(target, "Native exception attribute mutation is not implemented")
+                    return
+                if isinstance(target, ast.Subscript) and self._infer_expr_type(target.value).is_tuple():
+                    self._exception_semantics_error(target, "Native tuple item mutation is not supported")
+                    return
+                if (isinstance(target, ast.Name) and target.id in self.current_func.local_vars
+                        and isinstance(self.current_func.local_vars[target.id].var_type, ExceptionType)
+                        and not isinstance(value_type, ExceptionType)):
+                    self._exception_semantics_error(target, "Native except targets cannot be rebound to a different representation")
+                    return
             # Track variables assigned from NumPy arrays
             if self._is_np_array_expr(stmt.value):
                 for _t in stmt.targets:
@@ -3021,7 +3658,11 @@ include 'functions.inc'
                     var = self.current_func.local_vars.get(target.id) if self.current_func else None
                     if var:
                         _vt = self._infer_expr_type(stmt.value)
-                        if _vt.is_list() and getattr(_vt, "element_type", None) is not None and var.var_type != _vt:
+                        if isinstance(_vt, (ExceptionType, ExceptionArgType)):
+                            object.__setattr__(var, "var_type", _vt)
+                        elif _vt.is_tuple():
+                            object.__setattr__(var, "var_type", _vt)
+                        elif _vt.is_list() and getattr(_vt, "element_type", None) is not None and var.var_type != _vt:
                             object.__setattr__(var, "var_type", _vt)
                         elif _vt.is_float() and var.var_type.is_int():
                             object.__setattr__(var, "var_type", TYPE_FLOAT)
@@ -3355,6 +3996,10 @@ include 'functions.inc'
                 self._generate_statement(equiv_assign)
 
         elif isinstance(stmt, ast.AugAssign):
+            if isinstance(self._infer_expr_type(stmt.target), ExceptionType) or (
+                    isinstance(stmt.target, ast.Attribute) and isinstance(self._infer_expr_type(stmt.target.value), ExceptionType)):
+                self._exception_semantics_error(stmt, "Native exception mutation is not implemented")
+                return
             # Target += Expr
             if isinstance(stmt.target, ast.Name):
                 var = self.current_func.local_vars.get(stmt.target.id) if self.current_func else None
@@ -3710,15 +4355,14 @@ include 'functions.inc'
             pass
 
         elif isinstance(stmt, ast.With):
+            if any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in ast.walk(stmt)):
+                self._exception_semantics_error(stmt, "Native context frames across generator suspension are not implemented")
             self._emit_with_items(list(stmt.items), list(stmt.body))
 
         elif isinstance(stmt, getattr(ast, "TryStar", ())):
             self._exception_semantics_error(stmt, "Native exception groups and except* handlers are not implemented")
 
         elif isinstance(stmt, ast.Try):
-            for handler in stmt.handlers:
-                if handler.name:
-                    self._exception_semantics_error(handler, "Native exception objects bound by 'except ... as name' are not implemented")
             if any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in ast.walk(stmt)):
                 self._exception_semantics_error(stmt, "Native exception frames across generator suspension are not implemented")
             lbl_except = self.new_label("except")
@@ -3748,6 +4392,8 @@ include 'functions.inc'
             self.emit_raw(f"{lbl_except}:")
             self.emit(f"mov rsp, [rbp - {snapshot}]", "discard unfinished expression temporaries")
             self.emit(f"mov [rbp - {saved_error}], edx", "save active exception tag")
+            self.emit(f"mov [rbp - {saved_error + 8}], r8", "save exception message")
+            self.emit(f"mov [rbp - {saved_error + 16}], r9", "exception identity")
             for handler in stmt.handlers:
                 next_handler = self.new_label("next_handler")
                 if handler.type is not None:
@@ -3758,12 +4404,33 @@ include 'functions.inc'
                     self.emit(f"jmp {next_handler}")
                     self.emit_raw(f"{matched}:")
                 self._active_exception_slots.append(saved_error)
-                self.try_stack.append(lbl_unhandled)
+                bound_var = self.current_func.local_vars.get(handler.name) if handler.name else None
+                handler_failed = self.new_label("except_target_error")
+                if bound_var:
+                    available = self.new_label("exception_object_available")
+                    self.emit("test r9, r9")
+                    self.emit(f"jnz {available}")
+                    self.emit("xor r8d, r8d")
+                    self._emit_runtime_failure("unsupported native exception object for implicit runtime error")
+                    self.emit_raw(f"{available}:")
+                    self.emit(f"mov [rbp - {bound_var.stack_offset}], r9", "bind except target")
+                    frame = dict(kind='except_name', slot=bound_var.stack_offset, snapshot=snapshot,
+                                 handlers=self.try_stack[:] + [lbl_unhandled],
+                                 active=self._active_exception_slots[:], loops=self.loop_stack[:])
+                    self._cleanup_stack.append(frame)
+                self.try_stack.append(handler_failed if bound_var else lbl_unhandled)
                 for s in handler.body:
                     self._generate_statement(s)
                 self.try_stack.pop()
+                if bound_var:
+                    self._cleanup_stack.pop()
+                    self.emit(f"mov qword [rbp - {bound_var.stack_offset}], 0", "delete except target")
                 self._active_exception_slots.pop()
                 self.emit(f"jmp {lbl_finally}", "execute only the first matching handler")
+                if bound_var:
+                    self.emit_raw(f"{handler_failed}:")
+                    self.emit(f"mov qword [rbp - {bound_var.stack_offset}], 0", "delete except target on error")
+                    self.emit(f"jmp {lbl_unhandled}")
                 self.emit_raw(f"{next_handler}:")
             self.emit(f"jmp {lbl_unhandled}", "no handler matched")
 
@@ -3780,11 +4447,15 @@ include 'functions.inc'
             self.emit_raw(f"{lbl_unhandled}:")
             self.emit(f"mov rsp, [rbp - {snapshot}]", "unwind handler or else temporaries")
             self.emit(f"mov [rbp - {saved_error}], edx", "preserve pending exception through cleanup")
+            self.emit(f"mov [rbp - {saved_error + 8}], r8", "save exception message")
+            self.emit(f"mov [rbp - {saved_error + 16}], r9", "exception identity")
             self._active_exception_slots.append(saved_error)
             for s in stmt.finalbody:
                 self._generate_statement(s)
             self._active_exception_slots.pop()
             self.emit(f"mov edx, [rbp - {saved_error}]")
+            self.emit(f"mov r8, [rbp - {saved_error + 8}]", "restore exception message")
+            self.emit(f"mov r9, [rbp - {saved_error + 16}]", "exception identity")
             self._forward_native_error()
 
             self.emit_raw(f"{lbl_finally}:")
@@ -3798,23 +4469,44 @@ include 'functions.inc'
                 self._exception_semantics_error(stmt, "Native exception chaining is not implemented")
             exception_type = stmt.exc.func if isinstance(stmt.exc, ast.Call) else stmt.exc
             kind = self._builtin_exception_name(exception_type)
-            if isinstance(stmt.exc, ast.Call):
-                if stmt.exc.args or stmt.exc.keywords:
-                    self._exception_semantics_error(stmt, "Native exception payloads are not implemented")
             if stmt.exc is None:
                 if self._active_exception_slots:
                     self.emit(f"mov edx, [rbp - {self._active_exception_slots[-1]}]", "reraise active local exception")
+                    self.emit(f"mov r8, [rbp - {self._active_exception_slots[-1] + 8}]")
+                    self.emit(f"mov r9, [rbp - {self._active_exception_slots[-1] + 16}]")
                     self._forward_native_error()
                 else:
-                    self._emit_exception_transfer("RuntimeError")
+                    if self.target in ('win64', 'dll'):
+                        inactive = self.new_label('reraise_inactive')
+                        self.emit(f"mov r10, [rbp - {self._inherited_exception_slot}]")
+                        self.emit('test r10, r10')
+                        self.emit(f'jz {inactive}')
+                        self.emit('mov edx, [r10]', 'inherited active exception')
+                        self.emit('mov r8, [r10 - 8]')
+                        self.emit('mov r9, [r10 - 16]')
+                        self._forward_native_error()
+                        self.emit_raw(f'{inactive}:')
+                    self._emit_implicit_exception("RuntimeError", "No active exception to reraise")
+            elif isinstance(self._infer_expr_type(stmt.exc), ExceptionType) and not kind:
+                self._generate_expr(stmt.exc)
+                present = self.new_label('raised_exception_present')
+                self.emit("test rax, rax")
+                self.emit(f"jnz {present}")
+                self._emit_implicit_exception('TypeError', 'exceptions must derive from BaseException')
+                self.emit_raw(f"{present}:")
+                self.emit("mov edx, [rax]")
+                self.emit("mov r8, [rax + 8]")
+                self.emit("mov r9, rax")
+                self._forward_native_error()
             elif kind:
-                if (kind == 'StopIteration' and not self.try_stack and self.current_func
-                        and getattr(self.current_func.ast_node, "name", None) == "__next__"):
-                    self.emit("mov qword [_pyfasm_stop_iter], 1", "signal iterator exhaustion")
-                    self.emit("xor eax, eax", "return from __next__ on StopIteration")
-                    self._emit_func_exit()
+                if isinstance(stmt.exc, ast.Call):
+                    self._generate_expr(stmt.exc)
                 else:
-                    self._emit_exception_transfer(kind)
+                    self._emit_exception_constructor(kind, [], stmt)
+                self.emit("mov edx, [rax]")
+                self.emit("mov r8, [rax + 8]")
+                self.emit("mov r9, rax")
+                self._forward_native_error()
             else:
                 self._exception_semantics_error(stmt, "Native raise requires a supported builtin exception class without a payload")
 
@@ -3824,13 +4516,24 @@ include 'functions.inc'
             self._emit_truthy_check(stmt.test, lbl_failed)
             self.emit(f"jmp {lbl_ok}")
             self.emit_raw(f"{lbl_failed}:")
-            if stmt.msg is not None:
-                self._generate_expr(stmt.msg)
-            self._emit_exception_transfer("AssertionError")
+            self._emit_exception_constructor("AssertionError", [stmt.msg] if stmt.msg is not None else [], stmt)
+            self.emit("mov edx, [rax]")
+            self.emit("mov r8, [rax + 8]")
+            self.emit("mov r9, rax")
+            self._forward_native_error()
             self.emit_raw(f"{lbl_ok}:")
 
         elif isinstance(stmt, ast.Delete):
             for target in stmt.targets:
+                if isinstance(self._infer_expr_type(target), OptionalExceptionType):
+                    self._exception_semantics_error(target, "Deleting a nullable native exception reference is not implemented")
+                    continue
+                if isinstance(target, ast.Subscript) and self._infer_expr_type(target.value).is_tuple():
+                    self._exception_semantics_error(target, "Native tuple item deletion is not supported")
+                    continue
+                if isinstance(target, ast.Attribute) and isinstance(self._infer_expr_type(target.value), ExceptionType):
+                    self._exception_semantics_error(target, "Native exception attribute deletion is not implemented")
+                    continue
                 if isinstance(target, ast.Name) and self.current_func:
                     var = self.current_func.local_vars.get(target.id)
                     if var:
@@ -3850,83 +4553,155 @@ include 'functions.inc'
         ctx_cls = self.resolve_instance_class(item.context_expr)
         enter_m = self.resolve_class_method(ctx_cls, "__enter__") if ctx_cls else None
         exit_m = self.resolve_class_method(ctx_cls, "__exit__") if ctx_cls else None
-
-        if enter_m or exit_m:
-            self._generate_expr(item.context_expr)
-            self.emit("sub rsp, 16", "aligned slot for with context manager")
-            self.emit("mov [rsp], rax", "save context object")
-
-            if enter_m:
-                lbl_skip_enter = self.new_label("skip_enter")
-                self.emit("test rax, rax")
-                self.emit(f"jz {lbl_skip_enter}")
-                self.emit("mov rcx, [rsp]", "pass self to __enter__")
-                self.emit("sub rsp, 32", "shadow space")
-                self.emit(f"call {self._method_call_target(ctx_cls, '__enter__', enter_m)}")
-                self.emit("add rsp, 32")
-                self.emit_raw(f"{lbl_skip_enter}:")
-
-            if item.optional_vars is not None:
-                if isinstance(item.optional_vars, ast.Name):
-                    enter_cls = ctx_cls
-                    if enter_m and enter_m in self.module.functions:
-                        rt = self.module.functions[enter_m].return_type
-                        if isinstance(rt, InstanceType):
-                            enter_cls = rt.class_name
-                        elif rt != TYPE_VOID:
-                            enter_cls = None
-                    if enter_cls:
-                        self.local_var_classes[item.optional_vars.id] = enter_cls
-                self._assign_target(item.optional_vars, "rax")
-
-            self._emit_with_items(rest, body)
-
-            if exit_m:
-                lbl_skip_exit = self.new_label("skip_exit")
-                self.emit("mov rcx, [rsp]", "pass self to __exit__")
-                self.emit("test rcx, rcx")
-                self.emit(f"jz {lbl_skip_exit}")
-                self.emit("xor edx, edx", "exc_type = None")
-                self.emit("xor r8d, r8d", "exc_val = None")
-                self.emit("xor r9d, r9d", "exc_tb = None")
-                self.emit("sub rsp, 32", "shadow space")
-                self.emit(f"call {self._method_call_target(ctx_cls, '__exit__', exit_m)}")
-                self.emit("add rsp, 32")
-                self.emit_raw(f"{lbl_skip_exit}:")
-
-            self.emit("add rsp, 16", "release with context slot")
+        is_file = (isinstance(item.context_expr, ast.Call)
+                   and isinstance(item.context_expr.func, ast.Name) and item.context_expr.func.id == 'open'
+                   and 'open' not in self.module.functions
+                   and 'open' not in self.module.global_vars
+                   and 'open' not in self.current_func.local_vars)
+        if not is_file and not (enter_m and exit_m):
+            self._exception_semantics_error(item.context_expr, "Native with requires builtin open() or both __enter__ and __exit__ methods")
             return
+        exit_fn = self.module.functions.get(exit_m)
+        observes_value = False
+        if not is_file:
+            for cls in self._all_subclasses(ctx_cls):
+                for method, count in [('__enter__', 1), ('__exit__', 4)]:
+                    target = self.resolve_class_method(cls, method)
+                    fn = self.module.functions.get(target)
+                    signature = getattr(getattr(fn, 'ast_node', None), 'args', None)
+                    if (fn is None or len(fn.args) != count or fn.is_staticmethod or fn.is_classmethod
+                            or (signature and (signature.vararg or signature.kwarg or signature.kwonlyargs))):
+                        self._exception_semantics_error(item.context_expr, "Native context methods require ordinary __enter__(self) and __exit__(self, type, value, traceback) signatures")
+                    elif method == '__exit__':
+                        observes_value |= any(isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+                                              and node.id == fn.args[2].name for node in walk_local_scope(fn.ast_node))
+                        if exit_fn and fn.return_type != exit_fn.return_type:
+                            self._exception_semantics_error(item.context_expr, "Native polymorphic __exit__ requires a common return representation")
 
-        # Default Win32 / file handle context manager (e.g. with open(...) as f:)
+        snapshot = self._with_slots[id(item)]
+        saved_error, value_slot, result_slot = snapshot + 8, snapshot + 32, snapshot + 40
         self._generate_expr(item.context_expr)
-        opt_var = item.optional_vars if isinstance(item.optional_vars, ast.Name) else None
-        handle_offset = None
-        if opt_var and self.current_func:
-            var = self.current_func.local_vars.get(opt_var.id)
-            if var:
-                handle_offset = var.stack_offset
-                self.emit(f"mov [rbp - {handle_offset}], rax", f"assign {var.name}")
-        if handle_offset is None and item.optional_vars is not None:
-            self._assign_target(item.optional_vars, "rax")
-        if handle_offset is None:
-            self.emit("sub rsp, 16", "aligned slot for anonymous with handle")
-            self.emit("mov [rsp], rax", "save anonymous with handle")
-
+        self.emit(f"mov [rbp - {value_slot}], rax", "capture original context independently of as target")
+        if enter_m:
+            self.emit('mov rcx, rax')
+            self.emit('sub rsp, 32')
+            self.emit(f"call {self._method_call_target(ctx_cls, '__enter__', enter_m)}")
+            self.emit('add rsp, 32')
+        self.emit(f"mov [rbp - {snapshot}], rsp", "activate context only after successful entry")
+        frame = dict(kind='with', snapshot=snapshot, value=value_slot, result=result_slot,
+                     exit_target=self._method_call_target(ctx_cls, '__exit__', exit_m) if exit_m else None,
+                     observes_value=observes_value,
+                     result_type=exit_fn.return_type if exit_fn else TYPE_BOOL,
+                     handlers=self.try_stack[:], active=self._active_exception_slots[:], loops=self.loop_stack[:])
+        failed = self.new_label('with_error')
+        done = self.new_label('with_done')
+        propagate = self.new_label('with_propagate')
+        self._cleanup_stack.append(frame)
+        self.try_stack.append(failed)
+        if item.optional_vars is not None:
+            if isinstance(item.optional_vars, ast.Name) and enter_m:
+                rt = self.module.functions[enter_m].return_type
+                if isinstance(rt, InstanceType):
+                    self.local_var_classes[item.optional_vars.id] = rt.class_name
+            self._assign_target(item.optional_vars, 'rax')
         self._emit_with_items(rest, body)
+        self.try_stack.pop()
+        self._cleanup_stack.pop()
+        self._emit_with_exit(frame)
+        self.emit(f'jmp {done}')
+        self.emit_raw(f'{failed}:')
+        self.emit(f'mov [rbp - {saved_error}], edx')
+        self.emit(f"mov [rbp - {saved_error + 8}], r8", "save exception message")
+        self.emit(f"mov [rbp - {saved_error + 16}], r9", "exception identity")
+        self._active_exception_slots.append(saved_error)
+        self._emit_with_exit(frame, saved_error)
+        self._active_exception_slots.pop()
+        self._emit_with_exit_truth_check(frame, propagate)
+        self.emit(f'jmp {done}', 'exit suppressed the error')
+        self.emit_raw(f'{propagate}:')
+        self.emit(f'mov edx, [rbp - {saved_error}]')
+        self.emit(f"mov r8, [rbp - {saved_error + 8}]", "restore exception message")
+        self.emit(f"mov r9, [rbp - {saved_error + 16}]", "exception identity")
+        self._forward_native_error()
+        self.emit_raw(f'{done}:')
 
-        if handle_offset is not None:
-            self.emit(f"mov rcx, [rbp - {handle_offset}]", "handle to close")
+    def _emit_file_open_check(self) -> None:
+        opened = self.new_label('file_opened')
+        if self.target in ('win64', 'dll'):
+            self.emit('cmp rax, -1')
+            self.emit(f'jne {opened}')
+            self.emit('call [GetLastError]')
+            missing = self.new_label('file_missing')
+            denied = self.new_label('file_denied')
+            self.emit('cmp eax, 2', 'ERROR_FILE_NOT_FOUND')
+            self.emit(f'je {missing}')
+            self.emit('cmp eax, 3', 'ERROR_PATH_NOT_FOUND')
+            self.emit(f'je {missing}')
+            self.emit('cmp eax, 5', 'ERROR_ACCESS_DENIED')
+            self.emit(f'je {denied}')
+            self.emit('cmp eax, 32', 'ERROR_SHARING_VIOLATION')
+            self.emit(f'je {denied}')
+            self._emit_runtime_failure('unsupported native open error: Windows error mapping is not implemented')
+            self.emit_raw(f'{missing}:')
+            self._emit_file_error_object('FileNotFoundError', 2, 'No such file or directory')
+            self.emit_raw(f'{denied}:')
+            self._emit_file_error_object('PermissionError', 13, 'Permission denied')
+        elif self.target in ('linux', 'macos', 'apple'):
+            self.emit('test rax, rax')
+            self.emit(f'jns {opened}')
+            self._emit_exception_transfer('OSError')
+        self.emit_raw(f'{opened}:')
+
+    def _emit_file_error_object(self, kind: str, number: int, message: str) -> None:
+        """Consume the filename saved by open at RSP+32; transfer a full error."""
+        self.emit('mov r10, [rsp + 32]', 'original filename before any allocation')
+        self.emit('sub rsp, 96')
+        self.emit('mov qword [rsp + 32], 1')
+        self.emit(f'mov qword [rsp + 40], {number}')
+        self.emit('mov qword [rsp + 48], 3')
+        self._emit_string_pointer('rax', message)
+        self.emit('mov [rsp + 56], rax')
+        self.emit('mov qword [rsp + 64], 3')
+        self.emit('mov [rsp + 72], r10')
+        self._emit_exception_from_staged_args(kind, [1, 3, 3], 96)
+        self.emit(f'mov edx, {NATIVE_ERROR_TAGS[kind]}')
+        self._forward_native_error()
+
+    def _emit_with_exit(self, frame: Dict[str, Any], error_slot: Optional[int] = None) -> None:
+        self.emit(f"mov rsp, [rbp - {frame['snapshot']}]")
+        self.emit('and rsp, -16')
+        self.emit(f"mov rcx, [rbp - {frame['value']}]", 'use original context even if as target was rebound')
+        self.emit('sub rsp, 32')
+        if frame['exit_target']:
+            if error_slot is not None:
+                if frame['observes_value']:
+                    available = self.new_label('exit_exception_available')
+                    self.emit(f"cmp qword [rbp - {error_slot + 16}], 0")
+                    self.emit(f"jne {available}")
+                    self._emit_runtime_failure("unsupported native exception object for __exit__ value")
+                    self.emit_raw(f"{available}:")
+                self.emit(f"mov edx, [rbp - {error_slot}]", 'exception class tag')
+                self.emit(f"mov r8, [rbp - {error_slot + 16}]", 'original exception value')
+            else:
+                self.emit('xor edx, edx', 'normal exit receives None')
+                self.emit('xor r8d, r8d')
+            self.emit('xor r9d, r9d')
+            self.emit(f"call {frame['exit_target']}")
         else:
-            self.emit("mov rcx, [rsp]", "restore anonymous with handle")
-            self.emit("add rsp, 16", "release anonymous with handle slot")
+            self.emit('call _pyfasm_file_close')
+            self.emit('xor eax, eax', 'file exit never suppresses an exception')
+        self.emit(f"mov rsp, [rbp - {frame['snapshot']}]")
 
-        lbl_skip_close = self.new_label("skip_close")
-        self.emit("test rcx, rcx")
-        self.emit(f"jz {lbl_skip_close}")
-        self.emit("cmp rcx, -1")
-        self.emit(f"je {lbl_skip_close}")
-        self.emit("call _pyfasm_file_close")
-        self.emit_raw(f"{lbl_skip_close}:")
+    def _emit_with_exit_truth_check(self, frame: Dict[str, Any], false_label: str) -> None:
+        self.emit(f"mov [rbp - {frame['result']}], rax")
+        name = f"_pyfasm_exit_result_{self._label_counter}"
+        while name in self.current_func.local_vars or name in self.module.global_vars:
+            name += '_'
+        self.current_func.local_vars[name] = VariableSymbol(name, frame['result_type'], frame['result'])
+        try:
+            self._emit_truthy_check(ast.Name(id=name, ctx=ast.Load()), false_label)
+        finally:
+            del self.current_func.local_vars[name]
 
     def _assign_target(self, target_node: ast.AST, value_reg: str = "rax") -> None:
         if isinstance(target_node, ast.Name):
@@ -3935,6 +4710,20 @@ include 'functions.inc'
                 self.emit(f"mov [rbp - {var.stack_offset}], {value_reg}", f"assign {var.name}")
             elif target_node.id in self.module.global_vars:
                 self.emit(f"mov [{safe_global_label(target_node.id)}], {value_reg}", f"assign global {target_node.id}")
+        elif isinstance(target_node, (ast.Attribute, ast.Subscript)):
+            # Reuse ordinary assignment semantics, including descriptors and
+            # receiver/index evaluation after the incoming value.
+            name = f"_pyfasm_assignment_{id(target_node)}"
+            while name in self.current_func.local_vars or name in self.module.global_vars:
+                name += '_'
+            self.emit(f"mov [rbp - {self._assignment_slot}], {value_reg}")
+            self.current_func.local_vars[name] = VariableSymbol(name, self._infer_expr_type(target_node), self._assignment_slot)
+            try:
+                assignment = ast.Assign(targets=[target_node], value=ast.Name(id=name, ctx=ast.Load()))
+                ast.copy_location(assignment, target_node)
+                self._generate_statement(assignment)
+            finally:
+                del self.current_func.local_vars[name]
         elif isinstance(target_node, (ast.Tuple, ast.List)):
             if value_reg != "r10":
                 self.emit(f"mov r10, {value_reg}", "container item to unpack")
@@ -3993,6 +4782,7 @@ include 'functions.inc'
             else:
                 self.emit("mov rcx, [rsp]", "gen_ptr")
             self.emit("call _pyfasm_gen_next")
+            self._emit_native_status_check()
             if buf_var:
                 self.emit(f"mov rbx, [rbp - {buf_var.stack_offset}]", "gen_ptr")
             else:
@@ -4062,12 +4852,7 @@ include 'functions.inc'
                     self.emit(f"mov rcx, [rbp - {buf_var.stack_offset}]", "custom iter_ptr")
                 else:
                     self.emit("mov rcx, [rsp]", "custom iter_ptr")
-                self.emit("mov qword [_pyfasm_stop_iter], 0", "clear StopIteration flag")
-                self.emit("sub rsp, 32", "shadow space")
-                self.emit(f"call {self._method_call_target(eff_iter_cls, '__next__', next_m)}")
-                self.emit("add rsp, 32")
-                self.emit("cmp qword [_pyfasm_stop_iter], 0", "check StopIteration")
-                self.emit(f"jne {lbl_normal}")
+                self._emit_custom_iterator_step(self._method_call_target(eff_iter_cls, '__next__', next_m), lbl_normal)
                 self._assign_target(stmt.target, "rax")
 
                 for s in stmt.body:
@@ -4078,20 +4863,17 @@ include 'functions.inc'
 
                 if stmt.orelse:
                     self.emit_raw(f"{lbl_normal}:")
-                    self.emit("mov qword [_pyfasm_stop_iter], 0", "clear StopIteration")
                     if not buf_var:
                         self.emit("add rsp, 16", "cleanup custom iter_ptr")
                     for s in stmt.orelse:
                         self._generate_statement(s)
                     self.emit(f"jmp {lbl_end}")
                     self.emit_raw(f"{lbl_break}:")
-                    self.emit("mov qword [_pyfasm_stop_iter], 0", "clear StopIteration")
                     if not buf_var:
                         self.emit("add rsp, 16", "cleanup custom iter_ptr")
                     self.emit_raw(f"{lbl_end}:")
                 else:
                     self.emit_raw(f"{lbl_end}:")
-                    self.emit("mov qword [_pyfasm_stop_iter], 0", "clear StopIteration")
                     if not buf_var:
                         self.emit("add rsp, 16", "cleanup custom iter_ptr")
 
@@ -4402,6 +5184,8 @@ include 'functions.inc'
             return TYPE_INT
         if hasattr(ast, "Index") and isinstance(expr, ast.Index):
             return self._infer_expr_type(expr.value)
+        if isinstance(expr, ast.Call) and self._builtin_exception_name(expr.func):
+            return ExceptionType()
         if isinstance(expr, ast.Constant):
             if isinstance(expr.value, str):
                 return TYPE_STR
@@ -4429,10 +5213,15 @@ include 'functions.inc'
             elem_t = self._infer_expr_type(expr.elt)
             return ListType(element_type=elem_t) if elem_t else TYPE_LIST
         if isinstance(expr, ast.IfExp):
+            alternatives = [self._infer_expr_type(expr.body), self._infer_expr_type(expr.orelse)]
+            if any(isinstance(value, ExceptionType) for value in alternatives):
+                return OptionalExceptionType()
             return self._infer_expr_type(expr.body)
         if isinstance(expr, ast.NamedExpr):
             return self._infer_expr_type(expr.value)
         if isinstance(expr, ast.BoolOp):
+            if any(isinstance(self._infer_expr_type(value), ExceptionType) for value in expr.values):
+                return OptionalExceptionType()
             if expr.values:
                 return self._infer_expr_type(expr.values[-1])
             return TYPE_BOOL
@@ -4664,6 +5453,8 @@ include 'functions.inc'
                     if expr.args:
                         a0 = expr.args[0]
                         a0_t = self._infer_expr_type(a0)
+                        if fn_id == "sorted" and self._is_generator_expr(a0):
+                            return ListType(element_type=self._sort_item_type(a0, a0_t) or TYPE_INT)
                         if a0_t.is_str():
                             return ListType(element_type=TYPE_STR)
                         if a0_t.is_list() or a0_t.is_set():
@@ -4810,6 +5601,8 @@ include 'functions.inc'
                         return recv_t
                 if attr in ("isdigit", "isascii"):
                     return TYPE_BOOL
+                if attr == "read" and not self.resolve_instance_class(expr.func.value):
+                    return TYPE_STR
                 if attr in ("startswith", "endswith") and not self.resolve_instance_class(expr.func.value):
                     return TYPE_BOOL
                 if attr in ("bit_length", "count", "find", "index"):
@@ -4863,6 +5656,12 @@ include 'functions.inc'
                     if m and m in self.module.functions:
                         return self.module.functions[m].return_type
         if isinstance(expr, ast.Attribute):
+            if isinstance(self._infer_expr_type(expr.value), ExceptionType):
+                if expr.attr == 'args':
+                    return ExceptionArgsType()
+                if expr.attr in ('errno', 'strerror', 'filename', 'winerror', 'filename2'):
+                    return ExceptionArgType()
+                return TYPE_PTR
             if isinstance(expr.value, ast.Name) and expr.value.id == "sys":
                 if expr.attr in ("version", "platform", "byteorder"):
                     return TYPE_STR
@@ -4918,6 +5717,110 @@ include 'functions.inc'
         return TYPE_INT
 
     def _generate_expr(self, expr: ast.expr) -> None:
+        payload_types = (ExceptionArgType, ExceptionArgsType)
+        values = ([expr.left, expr.right] if isinstance(expr, ast.BinOp)
+                  else [expr.operand] if isinstance(expr, ast.UnaryOp) and not isinstance(expr.op, ast.Not)
+                  else [expr.value] if isinstance(expr, (ast.Attribute, ast.Yield, ast.YieldFrom)) else [])
+        if any(isinstance(self._infer_expr_type(value), payload_types) for value in values if value is not None):
+            self._exception_semantics_error(expr, "This operation on tagged exception payloads is not implemented")
+            return
+        if isinstance(expr, ast.Subscript) and isinstance(self._infer_expr_type(expr.value), ExceptionArgType):
+            self._exception_semantics_error(expr, "Subscripting a tagged exception scalar is not implemented")
+            return
+        if isinstance(expr, ast.Compare):
+            operands = [expr.left] + expr.comparators
+            if any(isinstance(self._infer_expr_type(value), ExceptionArgsType) for value in operands):
+                self._exception_semantics_error(expr, "Comparing native exception args tuples is not implemented")
+                return
+            if any(isinstance(self._infer_expr_type(value), ExceptionArgType) for value in operands):
+                if len(expr.ops) != 1 or not isinstance(expr.ops[0], (ast.Eq, ast.NotEq, ast.Is, ast.IsNot)):
+                    self._exception_semantics_error(expr, "Tagged exception scalars support equality and singleton identity comparisons")
+                    return
+                identity = isinstance(expr.ops[0], (ast.Is, ast.IsNot))
+                if identity and not any(isinstance(value, ast.Constant) and (value.value is None or isinstance(value.value, bool)) for value in operands):
+                    self._exception_semantics_error(expr, "Tagged scalar identity requires a None or bool singleton")
+                    return
+                self._emit_boxed_exception_arg(expr.left)
+                self.emit("sub rsp, 48")
+                self.emit("mov [rsp + 32], rax")
+                self._emit_boxed_exception_arg(expr.comparators[0])
+                self.emit("mov rdx, rax")
+                self.emit("mov rcx, [rsp + 32]")
+                self.emit(f"call _pyfasm_exception_arg_{'identity' if identity else 'equal'}")
+                self.emit("add rsp, 48")
+                if isinstance(expr.ops[0], (ast.NotEq, ast.IsNot)):
+                    self.emit("xor eax, 1")
+                return
+        contained = (list(expr.elts) if isinstance(expr, (ast.List, ast.Tuple, ast.Set))
+                     else [v for v in expr.keys if v is not None] + expr.values if isinstance(expr, ast.Dict)
+                     else [expr.elt] if isinstance(expr, (ast.ListComp, ast.SetComp, ast.GeneratorExp))
+                     else [expr.key, expr.value] if isinstance(expr, ast.DictComp)
+                     else expr.values if isinstance(expr, ast.BoolOp)
+                     else [expr.body, expr.orelse] if isinstance(expr, ast.IfExp)
+                     else [expr.value, expr.target] if isinstance(expr, ast.NamedExpr) else [])
+        if any(isinstance(self._infer_expr_type(value), payload_types) for value in contained):
+            self._exception_semantics_error(expr, "Containers, mixed selections and captures of tagged exception payloads are not implemented")
+            return
+        alternatives = (expr.values if isinstance(expr, ast.BoolOp)
+                        else [expr.body, expr.orelse] if isinstance(expr, ast.IfExp) else [])
+        if (any(isinstance(self._infer_expr_type(value), ExceptionType) for value in alternatives)
+                and any(not isinstance(self._infer_expr_type(value), ExceptionType)
+                        and not (isinstance(value, ast.Constant) and value.value is None) for value in alternatives)):
+            self._exception_semantics_error(expr, "Native conditional exception values cannot mix object and other representations")
+            return
+        if isinstance(expr, ast.Subscript) and isinstance(self._infer_expr_type(expr.value), ExceptionType):
+            self._exception_semantics_error(expr, "Native exception objects do not support subscripting; use args")
+            return
+        elements = ([expr.elt] if isinstance(expr, (ast.ListComp, ast.SetComp, ast.GeneratorExp))
+                    else [expr.key, expr.value] if isinstance(expr, ast.DictComp) else [])
+        if any(isinstance(self._infer_expr_type(value), ExceptionType) for value in elements):
+            self._exception_semantics_error(expr, "Native comprehensions of exception references are not implemented")
+            return
+        if (isinstance(expr, ast.Compare) and self.current_func and self.current_func.class_name
+                and self.current_func.ast_node.name == '__exit__' and len(self.current_func.args) == 4):
+            type_name = self.current_func.args[1].name
+            if any(isinstance(value, ast.Name) and value.id == type_name for value in [expr.left] + expr.comparators):
+                if len(expr.ops) != 1 or not isinstance(expr.ops[0], (ast.Eq, ast.NotEq, ast.Is, ast.IsNot)):
+                    self._exception_semantics_error(expr, "Unsupported native __exit__ exception type comparison")
+                    return
+                for index, value in enumerate([expr.left, expr.comparators[0]]):
+                    kind = self._builtin_exception_name(value)
+                    if kind:
+                        self.emit(f"mov rax, {NATIVE_ERROR_TAGS[kind]}")
+                    else:
+                        self._generate_expr(value)
+                    if index == 0:
+                        self.emit("push rax")
+                self.emit("pop r10")
+                self.emit("cmp r10, rax")
+                self.emit("setne al" if isinstance(expr.ops[0], (ast.NotEq, ast.IsNot)) else "sete al")
+                self.emit("movzx rax, al")
+                return
+        if isinstance(expr, ast.UnaryOp) and not isinstance(expr.op, ast.Not) and isinstance(self._infer_expr_type(expr.operand), ExceptionType):
+            self._exception_semantics_error(expr, "Native unary arithmetic on exception objects is not implemented")
+            return
+        if isinstance(expr, ast.NamedExpr) and (
+                isinstance(self._infer_expr_type(expr.value), ExceptionType) or
+                isinstance(self._infer_expr_type(expr.target), ExceptionType)):
+            self._exception_semantics_error(expr, "Native exception references in assignment expressions are not implemented")
+            return
+        if isinstance(expr, ast.BinOp) and any(isinstance(self._infer_expr_type(value), ExceptionType) for value in (expr.left, expr.right)):
+            self._exception_semantics_error(expr, "Native arithmetic on exception objects is not implemented")
+            return
+        if isinstance(expr, ast.Compare) and any(isinstance(self._infer_expr_type(value), ExceptionType) for value in [expr.left] + expr.comparators):
+            if any(not isinstance(op, (ast.Eq, ast.NotEq, ast.Is, ast.IsNot)) for op in expr.ops):
+                self._exception_semantics_error(expr, "Native exception objects support only identity and equality comparisons")
+                return
+            if any(not isinstance(self._infer_expr_type(value), ExceptionType)
+                   and not (isinstance(value, ast.Constant) and value.value is None)
+                   for value in [expr.left] + expr.comparators):
+                self._exception_semantics_error(expr, "Native exception comparisons require exception references or None")
+                return
+        if isinstance(expr, (ast.List, ast.Tuple, ast.Set, ast.Dict)):
+            values = list(expr.elts) if not isinstance(expr, ast.Dict) else [v for v in expr.keys if v is not None] + expr.values
+            if any(isinstance(self._infer_expr_type(value), ExceptionType) for value in values):
+                self._exception_semantics_error(expr, "Native containers of exception objects are not implemented")
+                return
         """Evaluates expr, placing 64-bit result in RAX."""
         if isinstance(expr, ast.Constant):
             if isinstance(expr.value, bool):
@@ -4962,6 +5865,18 @@ include 'functions.inc'
             var = self.current_func.local_vars.get(expr.id) if self.current_func else None
             if var:
                 self.emit(f"mov rax, [rbp - {var.stack_offset}]", f"load {var.name}")
+                if isinstance(var.var_type, ExceptionType) and not isinstance(var.var_type, OptionalExceptionType):
+                    bound = self.new_label("except_name_bound")
+                    self.emit("test rax, rax")
+                    self.emit(f"jnz {bound}")
+                    if var.is_arg:
+                        self._emit_runtime_failure("unsupported None value for a non-null native Exception parameter")
+                    else:
+                        message = (f"cannot access local variable '{expr.id}' where it is not associated with a value"
+                                   if self.py_version >= (3, 11)
+                                   else f"local variable '{expr.id}' referenced before assignment")
+                        self._emit_implicit_exception("UnboundLocalError", message)
+                    self.emit_raw(f"{bound}:")
             elif (self.current_func and hasattr(self.current_func, "global_names") and expr.id in self.current_func.global_names) or (expr.id in self.module.global_vars):
                 self.emit(f"mov rax, [{safe_global_label(expr.id)}]", f"load global {expr.id}")
             elif expr.id == "__file__" and getattr(expr, "_pyfasm_source_file", None):
@@ -4978,6 +5893,37 @@ include 'functions.inc'
                 self.emit(f"lea rax, [{safe_asm_label(expr.id)}]", f"address of {expr.id}")
 
         elif isinstance(expr, ast.Attribute):
+            if isinstance(self._infer_expr_type(expr.value), ExceptionType):
+                fields = ('errno', 'strerror', 'filename', 'winerror', 'filename2')
+                if expr.attr != 'args' and expr.attr not in fields:
+                    self._exception_semantics_error(expr, "Native exception objects expose args and supported OSError fields")
+                    return
+                self._generate_expr(expr.value)
+                present = self.new_label('exception_attribute_present')
+                self.emit("test rax, rax")
+                self.emit(f"jnz {present}")
+                self._emit_implicit_exception('AttributeError', f"'NoneType' object has no attribute '{expr.attr}'")
+                self.emit_raw(f"{present}:")
+                if expr.attr == 'args':
+                    self.emit("add rax, 16", "embedded immutable args tuple")
+                else:
+                    supported = self.new_label('os_error_attribute')
+                    for kind in ('OSError', 'FileNotFoundError', 'PermissionError'):
+                        self.emit(f"cmp qword [rax], {NATIVE_ERROR_TAGS[kind]}")
+                        self.emit(f"je {supported}")
+                    # Use the actual builtin name in AttributeError, not the static annotation.
+                    for kind, tag in NATIVE_ERROR_TAGS.items():
+                        next_kind = self.new_label('os_attribute_next')
+                        self.emit(f"cmp qword [rax], {tag}")
+                        self.emit(f"jne {next_kind}")
+                        self._emit_implicit_exception('AttributeError', f"'{kind}' object has no attribute '{expr.attr}'")
+                        self.emit_raw(f"{next_kind}:")
+                    self._emit_runtime_failure('unsupported native exception attribute receiver')
+                    self.emit_raw(f"{supported}:")
+                    self.emit("mov r10, [rax + 16]")
+                    self.emit("imul r10, 24")
+                    self.emit(f"lea rax, [rax + r10 + {24 + 16 * fields.index(expr.attr)}]", "boxed OSError field")
+                return
             if (
                 isinstance(expr.value, ast.Attribute)
                 and expr.value.attr == "version_info"
@@ -6001,6 +6947,31 @@ include 'functions.inc'
                 self.emit("movzx rax, al")
 
         elif isinstance(expr, ast.Subscript):
+            if isinstance(self._infer_expr_type(expr.value), ExceptionArgsType):
+                if isinstance(expr.slice, ast.Slice) or not (self._infer_expr_type(expr.slice).is_int() or self._infer_expr_type(expr.slice).is_bool()):
+                    self._exception_semantics_error(expr, "Native exception args currently support only integer indexing")
+                    return
+                self._generate_expr(expr.value)
+                self.emit("sub rsp, 16")
+                self.emit("mov [rsp], rax")
+                self._generate_expr(expr.slice)
+                self.emit("mov rdx, rax")
+                self.emit("mov r10, [rsp]")
+                self.emit("add rsp, 16")
+                nonnegative = self.new_label("exception_arg_nonnegative")
+                indexed = self.new_label("exception_arg_indexed")
+                self.emit("test rdx, rdx")
+                self.emit(f"jns {nonnegative}")
+                self.emit("add rdx, [r10]")
+                self.emit_raw(f"{nonnegative}:")
+                self.emit("cmp rdx, [r10]")
+                self.emit(f"jb {indexed}")
+                self.emit(f"lea r8, [{self.get_or_create_string('tuple index out of range')}]")
+                self._emit_exception_transfer('IndexError', message=True, with_object=True)
+                self.emit_raw(f"{indexed}:")
+                self.emit("mov rax, [r10 + rdx * 8 + 8]")
+                return
+
             if isinstance(expr.slice, ast.Slice):
                 self._generate_expr(expr.value)
                 self.emit("push rax", "container pointer")
@@ -6248,6 +7219,7 @@ include 'functions.inc'
                             self.emit("mov rcx, rax")
                             self.emit("sub rsp, 32")
                             self.emit("call _pyfasm_gen_to_list")
+                            self._emit_native_status_check()
                             self.emit("add rsp, 32")
                         else:
                             self._generate_expr(elt.value)
@@ -6814,7 +7786,7 @@ include 'functions.inc'
             self.emit("movq r10, xmm1")
             self.emit("shl r10, 1", "reject positive and negative zero divisors")
             self.emit(f"jnz {nonzero}")
-            self._emit_exception_transfer("ZeroDivisionError")
+            self._emit_implicit_exception("ZeroDivisionError", self._zero_division_message(op, left_is_float or right_is_float))
             self.emit_raw(f"{nonzero}:")
         if isinstance(op, ast.Add):
             self.emit("addsd xmm0, xmm1")
@@ -6886,7 +7858,7 @@ include 'functions.inc'
             lbl_div_end = self.new_label("div_end")
             self.emit("test r11, r11")
             self.emit(f"jnz {lbl_div_ok}")
-            self._emit_exception_transfer("ZeroDivisionError")
+            self._emit_implicit_exception("ZeroDivisionError", self._zero_division_message(op, False))
             self.emit_raw(f"{lbl_div_ok}:")
             self.emit("cqo")
             self.emit("idiv r11")
@@ -6903,7 +7875,7 @@ include 'functions.inc'
             lbl_mod_end = self.new_label("mod_end")
             self.emit("test r11, r11")
             self.emit(f"jnz {lbl_mod_ok}")
-            self._emit_exception_transfer("ZeroDivisionError")
+            self._emit_implicit_exception("ZeroDivisionError", self._zero_division_message(op, False))
             self.emit_raw(f"{lbl_mod_ok}:")
             self.emit("cqo")
             self.emit("idiv r11")
@@ -8835,6 +9807,95 @@ include 'functions.inc'
         return False
 
     def _generate_call(self, call: ast.Call) -> None:
+        payload_types = (ExceptionArgType, ExceptionArgsType)
+        func_name = call.func.id if isinstance(call.func, ast.Name) else None
+        if isinstance(self._infer_expr_type(call.func), payload_types):
+            self._exception_semantics_error(call, "Native tagged exception payloads are not callable")
+            return
+        if any(isinstance(self._infer_expr_type(keyword.value), payload_types) for keyword in call.keywords):
+            self._exception_semantics_error(call, "Native keyword arguments cannot accept tagged exception payloads")
+            return
+        if isinstance(call.func, ast.Attribute) and isinstance(self._infer_expr_type(call.func.value), payload_types):
+            self._exception_semantics_error(call, "Methods on tagged exception payloads are not implemented")
+            return
+        if any(isinstance(self._infer_expr_type(arg), payload_types) for arg in call.args):
+            builtin = (func_name is not None and func_name not in self.module.functions
+                       and func_name not in self.module.classes and func_name not in self.module.global_vars
+                       and not (self.current_func and func_name in self.current_func.local_vars))
+            allowed = bool(self._builtin_exception_name(call.func))
+            if builtin:
+                allowed |= func_name in ('print', 'str', 'repr', 'bool', 'isinstance')
+                allowed |= func_name == 'len' and len(call.args) == 1 and isinstance(self._infer_expr_type(call.args[0]), ExceptionArgsType)
+            if not allowed:
+                self._exception_semantics_error(call, "This native call cannot accept tagged exception payloads")
+                return
+        if (func_name == 'isinstance' and len(call.args) == 2
+                and isinstance(self._infer_expr_type(call.args[0]), ExceptionArgType)):
+            classes = call.args[1].elts if isinstance(call.args[1], ast.Tuple) else [call.args[1]]
+            tags = set()
+            supported = {'int': {1, 2}, 'bool': {2}, 'str': {3}, 'object': {0, 1, 2, 3}, 'float': set(),
+                         'Exception': set(), 'BaseException': set()}
+            for cls in classes:
+                if (not isinstance(cls, ast.Name) or cls.id not in supported
+                        or cls.id in self.module.functions or cls.id in self.module.classes or cls.id in self.module.global_vars
+                        or (self.current_func and cls.id in self.current_func.local_vars)):
+                    self._exception_semantics_error(call, "Tagged exception isinstance requires supported unshadowed builtin scalar classes")
+                    return
+                tags.update(supported[cls.id])
+            self._generate_expr(call.args[0])
+            yes, done = self.new_label('arg_isinstance'), self.new_label('arg_isinstance_done')
+            for tag in sorted(tags):
+                self.emit(f"cmp qword [rax], {tag}")
+                self.emit(f"je {yes}")
+            self.emit("xor eax, eax")
+            self.emit(f"jmp {done}")
+            self.emit_raw(f"{yes}:")
+            self.emit("mov eax, 1")
+            self.emit_raw(f"{done}:")
+            return
+        if isinstance(self._infer_expr_type(call.func), ExceptionType):
+            self._exception_semantics_error(call, "Native exception references are not callable")
+            return
+        if (isinstance(call.func, ast.Name) and call.func.id in ('type', 'int', 'float', 'len', 'hash')
+                and any(isinstance(self._infer_expr_type(arg), ExceptionType) for arg in call.args)):
+            self._exception_semantics_error(call, "This builtin operation on native exception objects is not implemented")
+            return
+        if (isinstance(call.func, ast.Name) and call.func.id == '_pyfasm_closure_new'
+                and any(isinstance(self._infer_expr_type(arg), ExceptionType) for arg in call.args[1:])):
+            self._exception_semantics_error(call, "Native exception references captured by closures are not implemented")
+            return
+        if (isinstance(call.func, ast.Name) and call.func.id == '_pyfasm_cell_set' and len(call.args) > 1
+                and isinstance(self._infer_expr_type(call.args[1]), ExceptionType)):
+            self._exception_semantics_error(call, "Native exception references captured by closures are not implemented")
+            return
+        if isinstance(call.func, ast.Attribute) and isinstance(self._infer_expr_type(call.func.value), ExceptionType):
+            self._exception_semantics_error(call, "Native exception methods are not implemented; use str, repr, isinstance or args")
+            return
+        kind = self._builtin_exception_name(call.func)
+        if kind:
+            if call.keywords or any(isinstance(arg, ast.Starred) for arg in call.args):
+                self._exception_semantics_error(call, "Native exception constructors require positional scalar args without dynamic unpacking")
+                return
+            self._emit_exception_constructor(kind, call.args, call)
+            return
+        if (isinstance(call.func, ast.Name) and call.func.id == 'isinstance' and len(call.args) == 2
+                and isinstance(self._infer_expr_type(call.args[0]), ExceptionType)):
+            tags = self._handler_error_tags(call.args[1])
+            self._generate_expr(call.args[0])
+            yes, done = self.new_label('exception_isinstance'), self.new_label('exception_isinstance_done')
+            no = self.new_label('exception_isinstance_no')
+            self.emit("test rax, rax")
+            self.emit(f"jz {no}")
+            for tag in sorted(tags):
+                self.emit(f"cmp qword [rax], {tag}")
+                self.emit(f"je {yes}")
+            self.emit_raw(f"{no}:")
+            self.emit("xor eax, eax")
+            self.emit(f"jmp {done}")
+            self.emit_raw(f"{yes}:")
+            self.emit("mov eax, 1")
+            self.emit_raw(f"{done}:")
+            return
         # String .format(...) method desugaring
         if isinstance(call.func, ast.Attribute) and call.func.attr == "format":
             if isinstance(call.func.value, ast.Constant) and isinstance(call.func.value.value, str):
@@ -9295,6 +10356,7 @@ include 'functions.inc'
                 self.emit("mov rcx, rax")
                 self.emit("sub rsp, 32")
                 self.emit("call _pyfasm_gen_to_list")
+                self._emit_native_status_check()
                 self.emit("add rsp, 32")
             self.emit("mov rdx, rax", "src iterable")
             self.emit("pop rcx", "dest list")
@@ -9368,22 +10430,48 @@ include 'functions.inc'
                 else self._infer_expr_type(call.func.value)
             )
             if val_type.is_list():
-                if call.args:
-                    self.emit("sub rsp, 48", "list.pop(index) receiver and shadow space")
-                    self._generate_expr(call.func.value)
-                    self.emit("mov [rsp + 32], rax")
-                    self._generate_expr(call.args[0])
-                    self.emit("mov rdx, rax", "pop index")
-                    self.emit("mov rcx, [rsp + 32]", "list receiver")
-                    self.emit("call _pyfasm_list_pop_index")
-                    self.emit("add rsp, 48")
+                if len(call.args) > 1 or call.keywords or any(isinstance(arg, ast.Starred) for arg in call.args):
+                    self._call_binding_error(call, "Native list.pop() accepts at most one positional index")
                     return
-                if var:
-                    self.emit(f"mov rcx, [rbp - {var.stack_offset}]", "list_ptr")
+                index_type = self._infer_expr_type(call.args[0]) if call.args else TYPE_INT
+                integer_index = index_type.is_int() or index_type.is_bool()
+                if call.args and isinstance(call.args[0], ast.Constant) and call.args[0].value is None:
+                    integer_index = False
+                if call.args and (isinstance(index_type, InstanceType) or self._is_ambiguous_dynamic_expr(call.args[0])):
+                    self._exception_semantics_error(call, "Native list.pop() requires a resolved builtin index; custom __index__ is not implemented")
+                    return
+                self.emit("sub rsp, 48", "list.pop receiver and shadow space")
+                self._generate_expr(call.func.value)
+                self.emit("mov [rsp + 32], rax", "evaluate receiver before index")
+                if call.args:
+                    self._generate_expr(call.args[0])
                 else:
-                    self._generate_expr(call.func.value)
-                    self.emit("mov rcx, rax", "list_ptr")
-                self.emit("call _pyfasm_list_pop")
+                    self.emit("mov rax, -1", "default pop index")
+                if not integer_index:
+                    type_name = index_type.name
+                    if isinstance(call.args[0], ast.Constant) and call.args[0].value is None:
+                        type_name = 'NoneType'
+                    self._emit_implicit_exception('TypeError', f"'{type_name}' object cannot be interpreted as an integer")
+                    return
+                self.emit("mov rdx, rax", "pop index")
+                self.emit("mov rcx, [rsp + 32]", "reload receiver after index side effects")
+                nonempty = self.new_label("pop_nonempty")
+                self.emit("cmp qword [rcx], 0")
+                self.emit(f"jne {nonempty}")
+                self._emit_implicit_exception('IndexError', 'pop from empty list')
+                self.emit_raw(f"{nonempty}:")
+                normalized = self.new_label("pop_normalized")
+                valid = self.new_label("pop_valid")
+                self.emit("test rdx, rdx")
+                self.emit(f"jns {normalized}")
+                self.emit("add rdx, [rcx]", "normalize against current length")
+                self.emit_raw(f"{normalized}:")
+                self.emit("cmp rdx, [rcx]")
+                self.emit(f"jb {valid}", "unsigned comparison rejects negative indices")
+                self._emit_implicit_exception('IndexError', 'pop index out of range')
+                self.emit_raw(f"{valid}:")
+                self.emit("call _pyfasm_list_pop_index")
+                self.emit("add rsp, 48")
                 return
             if val_type.is_dict() and call.args:
                 is_tuple_key = isinstance(call.args[0], ast.Tuple)
@@ -9896,6 +10984,7 @@ include 'functions.inc'
                     self.emit("mov rcx, rax")
                     self.emit("sub rsp, 32", "shadow space")
                     self.emit("call _pyfasm_gen_to_list")
+                    self._emit_native_status_check()
                     self.emit("add rsp, 32")
                 if getattr(arg0_t, "element_type", None) and arg0_t.element_type.is_float():
                     self.emit("mov rcx, rax")
@@ -9936,6 +11025,7 @@ include 'functions.inc'
                     self.emit("mov rcx, rax", "gen_ptr")
                     self.emit("sub rsp, 32", "shadow space")
                     self.emit("call _pyfasm_gen_to_list")
+                    self._emit_native_status_check()
                     self.emit("add rsp, 32")
                 else:
                     self._generate_expr(arg0)
@@ -10530,6 +11620,7 @@ include 'functions.inc'
                         self.emit("mov rcx, rax")
                         self.emit("sub rsp, 32")
                         self.emit("call _pyfasm_gen_to_list")
+                        self._emit_native_status_check()
                         self.emit("add rsp, 32")
                     else:
                         self._generate_expr(call.args[0])
@@ -12174,15 +13265,27 @@ include 'functions.inc'
 
         # Built-in runtime calls
         if func_name == "open" and call.args:
+            if (len(call.args) > 2 or call.keywords or any(isinstance(arg, ast.Starred) for arg in call.args)
+                    or not self._infer_expr_type(call.args[0]).is_str()
+                    or self._is_ambiguous_dynamic_expr(call.args[0])):
+                self._exception_semantics_error(call, "Native open requires a resolved str filename and an optional positional text mode; other file arguments are not implemented")
+                return
+            if len(call.args) > 1 and (not isinstance(call.args[1], ast.Constant)
+                                      or call.args[1].value not in ('r', 'rt', 'w', 'wt', 'a', 'at')):
+                self._exception_semantics_error(call, "Native open supports only literal r/rt/w/wt/a/at text modes")
+                return
             self._generate_expr(call.args[0])
-            self.emit("push rax", "save filename")
+            self.emit("sub rsp, 64", "open call frame and original filename")
+            self.emit("mov [rsp + 32], rax")
             if len(call.args) > 1:
                 self._generate_expr(call.args[1])
                 self.emit("mov rdx, rax", "mode")
             else:
                 self.emit("xor edx, edx", "mode = default 'r'")
-            self.emit("pop rcx", "filename")
+            self.emit("mov rcx, [rsp + 32]", "filename")
             self.emit("call _pyfasm_file_open")
+            self._emit_file_open_check()
+            self.emit("add rsp, 64")
             return
 
         if func_name == "file_read" and call.args:
@@ -12233,7 +13336,18 @@ include 'functions.inc'
                     else:
                         arg_type = self._infer_expr_type(arg)
                         self._generate_expr(arg)
-                        if arg_type.is_str():
+                        if isinstance(arg_type, ExceptionArgType):
+                            self.emit("mov rcx, rax")
+                            self.emit("sub rsp, 32")
+                            self.emit("call _pyfasm_exception_arg_str")
+                            self.emit("mov rcx, rax")
+                            self.emit("call _pyfasm_print_str")
+                            self.emit("add rsp, 32")
+                        elif isinstance(arg_type, ExceptionType):
+                            self._emit_exception_text(False)
+                            self.emit("mov rcx, rax")
+                            self.emit("call _pyfasm_print_str")
+                        elif arg_type.is_str():
                             self.emit("mov rcx, rax")
                             self.emit("call _pyfasm_print_str")
                         elif arg_type.is_float():
@@ -12241,6 +13355,16 @@ include 'functions.inc'
                             self.emit("call _pyfasm_print_float")
                         elif arg_type.is_list():
                             self.emit("mov rcx, rax")
+                            elem_type = getattr(arg_type, "element_type", None)
+                            repr_callback = self._container_repr_callback(elem_type)
+                            if repr_callback:
+                                self.emit(f"lea rdx, [{repr_callback}]")
+                                self.emit("sub rsp, 32", "shadow space for list repr")
+                                self.emit("call _pyfasm_list_to_str_with_checked")
+                                self.emit("add rsp, 32")
+                                self.emit("mov rcx, rax")
+                                self.emit("call _pyfasm_print_str")
+                                continue
                             if self.target in ("win64", "dll"):
                                 helper = self._select_win64_list_printer(arg_type)
                                 self.emit("sub rsp, 32", "shadow space")
@@ -12344,18 +13468,19 @@ include 'functions.inc'
                 self.emit("call _pyfasm_print_char")
             return
 
-        if func_name == "next" and call.args:
+        if func_name == "next":
+            if not 1 <= len(call.args) <= 2 or call.keywords or any(isinstance(arg, ast.Starred) for arg in call.args):
+                self._call_binding_error(call, "Native next() requires one or two positional arguments without dynamic unpacking")
+                return
             it_cls = self.resolve_instance_class(call.args[0])
             next_m = self.resolve_class_method(it_cls, "__next__") if it_cls else None
             if next_m:
                 if len(call.args) == 1:
                     self._generate_expr(call.args[0])
                     self.emit("mov rcx, rax", "pass self to __next__")
-                    self.emit("mov qword [_pyfasm_stop_iter], 0", "clear StopIteration flag")
                     self.emit("sub rsp, 32", "shadow space")
                     self.emit(f"call {self._method_call_target(it_cls, '__next__', next_m)}")
                     self.emit("add rsp, 32")
-                    self.emit("mov qword [_pyfasm_stop_iter], 0", "clear StopIteration flag")
                     return
                 else:
                     lbl_ok = self.new_label("next_inst_ok")
@@ -12365,23 +13490,43 @@ include 'functions.inc'
                     self._generate_expr(call.args[1])
                     self.emit("mov [rsp + 8], rax", "save default value")
                     self.emit("mov rcx, [rsp]", "pass self to __next__")
-                    self.emit("mov qword [_pyfasm_stop_iter], 0", "clear StopIteration flag")
-                    self.emit("sub rsp, 32", "shadow space")
-                    self.emit(f"call {self._method_call_target(it_cls, '__next__', next_m)}")
-                    self.emit("add rsp, 32")
-                    self.emit("cmp qword [_pyfasm_stop_iter], 0", "check StopIteration")
-                    self.emit(f"je {lbl_ok}")
-                    self.emit("mov qword [_pyfasm_stop_iter], 0", "clear StopIteration flag")
+                    exhausted = self.new_label("next_custom_exhausted")
+                    self._emit_custom_iterator_step(self._method_call_target(it_cls, '__next__', next_m), exhausted)
+                    self.emit(f"jmp {lbl_ok}")
+                    self.emit_raw(f"{exhausted}:")
                     self.emit("mov rax, [rsp + 8]", "use default value")
                     self.emit_raw(f"{lbl_ok}:")
                     self.emit("add rsp, 16", "cleanup custom next() slot")
                     return
+            if not self._is_generator_expr(call.args[0]):
+                operand_type = self._infer_expr_type(call.args[0])
+                primitive = (operand_type.is_int() or operand_type.is_float() or operand_type.is_bool()
+                             or operand_type.is_str() or operand_type.is_list() or operand_type.is_tuple()
+                             or operand_type.is_dict() or operand_type.is_set())
+                if primitive and not self._is_ambiguous_dynamic_expr(call.args[0]):
+                    for argument in call.args:
+                        self._generate_expr(argument)
+                    type_name = operand_type.name
+                    if isinstance(call.args[0], ast.Constant) and call.args[0].value is None:
+                        type_name = 'NoneType'
+                    self._emit_implicit_exception('TypeError', f"'{type_name}' object is not an iterator")
+                else:
+                    self._exception_semantics_error(call, "Native next() requires a resolved generator or a class defining __next__")
+                return
             if len(call.args) == 1:
                 self._generate_expr(call.args[0])
+                self.emit("sub rsp, 48", "shadow space and saved generator")
+                self.emit("mov [rsp + 32], rax")
                 self.emit("mov rcx, rax", "gen_ptr")
-                self.emit("sub rsp, 32", "shadow space for gen_next")
                 self.emit("call _pyfasm_gen_next")
-                self.emit("add rsp, 32", "restore shadow space")
+                self._emit_native_status_check()
+                self.emit("mov r10, [rsp + 32]")
+                self.emit("add rsp, 48")
+                yielded = self.new_label("next_yielded")
+                self.emit("cmp qword [r10 + 16], 0")
+                self.emit(f"je {yielded}")
+                self._emit_implicit_exception("StopIteration")
+                self.emit_raw(f"{yielded}:")
                 return
             else:
                 self._generate_expr(call.args[0])
@@ -12391,6 +13536,7 @@ include 'functions.inc'
                 self.emit("mov rcx, [rsp + 8]", "gen_ptr")
                 self.emit("sub rsp, 32", "shadow space for gen_next")
                 self.emit("call _pyfasm_gen_next")
+                self._emit_native_status_check()
                 self.emit("add rsp, 32", "restore shadow space")
                 lbl_check_exhausted = self.new_label("next_check_exhausted")
                 lbl_done = self.new_label("next_done")
@@ -12588,6 +13734,7 @@ include 'functions.inc'
                 self.emit("mov rcx, rbx", "gen_ptr")
                 self.emit("sub rsp, 32", "shadow space for gen_next")
                 self.emit("call _pyfasm_gen_next")
+                self._emit_native_status_check()
                 self.emit("add rsp, 32", "restore shadow space")
                 self.emit("cmp qword [rbx + 16], 1", "check done flag")
                 self.emit(f"je .done_{lbl_done}")
@@ -12697,6 +13844,7 @@ include 'functions.inc'
                 self.emit("mov rcx, rax", "gen_ptr")
                 self.emit("sub rsp, 32", "shadow space")
                 self.emit("call _pyfasm_gen_to_list")
+                self._emit_native_status_check()
                 self.emit("add rsp, 32")
                 return
 
@@ -12850,6 +13998,7 @@ include 'functions.inc'
                 self.emit("mov rcx, rax")
                 self.emit("sub rsp, 32")
                 self.emit("call _pyfasm_gen_to_list")
+                self._emit_native_status_check()
                 self.emit("add rsp, 32")
             self.emit("mov rcx, rax", "argument to set")
             if caller_type.is_str():
@@ -12982,50 +14131,13 @@ include 'functions.inc'
             self.emit("add rsp, 32", "restore shadow space")
             return
 
-        # Built-in sorted(iterable) or list.sort()
-        if func_name == "sorted" and len(call.args) >= 1:
-            is_gen = self._is_generator_expr(call.args[0])
-            src_type = self._infer_expr_type(call.args[0])
-            self._generate_expr(call.args[0])
-            if is_gen:
-                self.emit("mov rcx, rax")
-                self.emit("sub rsp, 32")
-                self.emit("call _pyfasm_gen_to_list")
-                self.emit("add rsp, 32")
-            elif src_type.is_dict():
-                self.emit("mov rcx, rax", "dict_ptr")
-                self.emit("sub rsp, 32")
-                self.emit("call _pyfasm_dict_keys")
-                self.emit("add rsp, 32")
-            self.emit("mov rcx, rax", "pass list to sort")
-            self.emit("sub rsp, 32", "shadow space for _pyfasm_sorted")
-            self.emit("call _pyfasm_sorted")
-            if self._sort_items_are_str(call.args[0], src_type):
-                self.emit("mov rcx, rax", "sorted copy")
-                self.emit("call _pyfasm_list_sort_str")
-            if self._sort_reverse_requested(call):
-                self.emit("mov rcx, rax", "sorted copy")
-                self.emit("call _pyfasm_list_reverse")
-            self.emit("add rsp, 32", "restore shadow space")
+        # Built-in sorted(iterable) or list.sort(): never ignore arguments.
+        if func_name == "sorted":
+            self._generate_sort_call(call, in_place=False)
             return
 
-        if (func_name == "sort" or attr_name == "sort") and (isinstance(call.func, ast.Attribute) or len(call.args) >= 1):
-            list_node = call.func.value if isinstance(call.func, ast.Attribute) else call.args[0]
-            self._generate_expr(list_node)
-            self.emit("push rax", "keep list across sort")
-            self.emit("push rax", "keep stack aligned")
-            self.emit("mov rcx, rax", "pass list to sort")
-            self.emit("sub rsp, 32", "shadow space for sort")
-            if self._sort_items_are_str(list_node, self._infer_expr_type(list_node)):
-                self.emit("call _pyfasm_list_sort_str")
-            else:
-                self.emit("call _pyfasm_list_sort")
-            self.emit("add rsp, 32", "restore shadow space")
-            self.emit("pop rcx")
-            self.emit("pop rcx", "sorted list")
-            if self._sort_reverse_requested(call):
-                self.emit("call _pyfasm_list_reverse")
-            self.emit("xor eax, eax", "sort() returns None")
+        if attr_name == "sort" and isinstance(call.func, ast.Attribute):
+            self._generate_sort_call(call, in_place=True)
             return
 
         # NanoGEMM / NumPy matmul and dot product
@@ -13175,20 +14287,31 @@ include 'functions.inc'
             return
 
         # functools.reduce(fn, seq, [initial])
-        if (func_name in ("reduce", "functools_reduce") or (prefix == "functools" and attr_name == "reduce")) and len(call.args) >= 2:
-            has_init = 1 if len(call.args) >= 3 else 0
+        if func_name in ("reduce", "functools_reduce") or (prefix == "functools" and attr_name == "reduce"):
+            if call.keywords or len(call.args) not in (2, 3):
+                self._exception_semantics_error(call, "native reduce requires two or three positional arguments")
+                return
+            if not self._infer_expr_type(call.args[1]).is_list():
+                self._exception_semantics_error(call, "native reduce currently requires a resolved list iterable")
+                return
+            has_init = int(len(call.args) == 3)
+            self._generate_expr(call.args[0])
+            self.emit("push rax", "reduce callable, evaluated first")
+            self._generate_expr(call.args[1])
+            self.emit("push rax", "reduce list, evaluated second")
             if has_init:
                 self._generate_expr(call.args[2])
-                self.emit("push rax", "initial value")
+                self.emit("mov r8, rax", "initial, evaluated last")
             else:
-                self.emit("xor eax, eax")
-                self.emit("push rax", "dummy initial value")
-            self._generate_expr(call.args[1])
-            self.emit("push rax", "list")
-            self._generate_expr(call.args[0])
-            self.emit("mov rcx, rax", "fn")
+                self.emit("xor r8d, r8d", "no initial value")
             self.emit("pop rdx", "list")
-            self.emit("pop r8", "initial")
+            self.emit("pop rcx", "fn")
+            if not has_init and self.target in ('win64', 'dll'):
+                nonempty = self.new_label("reduce_nonempty")
+                self.emit("cmp qword [rdx], 0")
+                self.emit(f"jne {nonempty}")
+                self._emit_implicit_exception('TypeError', 'reduce() of empty iterable with no initial value')
+                self.emit_raw(f"{nonempty}:")
             self.emit(f"mov r9d, {has_init}", "has initial flag")
             self.emit("sub rsp, 32", "shadow space for _pyfasm_functools_reduce")
             self.emit("call _pyfasm_functools_reduce")

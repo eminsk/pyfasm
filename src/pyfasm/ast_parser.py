@@ -1468,6 +1468,7 @@ class NonlocalCellTransformer(ast.NodeTransformer):
     def visit_Try(self, node: ast.Try) -> ast.AST:
         node.body = self._visit_stmt_block(node.body)
         for handler in node.handlers:
+            handler._pyfasm_captured_target = bool(handler.name and handler.name in self.active_cells)
             if handler.type is not None:
                 handler.type = self.visit(handler.type)
             handler.body = self._visit_stmt_block(handler.body)
@@ -1673,26 +1674,6 @@ class AstAnalyzer:
                 return src_lines[ln - 1]
             return None
 
-        cm_classes: Set[str] = set()
-        for cls_node in ast.walk(tree):
-            if isinstance(cls_node, ast.ClassDef):
-                for cls_item in cls_node.body:
-                    if isinstance(cls_item, (ast.FunctionDef, ast.AsyncFunctionDef)) and cls_item.name in ("__enter__", "__exit__"):
-                        cm_classes.add(cls_node.name)
-                        break
-
-        cm_var_names: Set[str] = set()
-        if cm_classes:
-            for sub in ast.walk(tree):
-                if isinstance(sub, ast.Assign) and isinstance(sub.value, ast.Call) and isinstance(sub.value.func, ast.Name):
-                    if sub.value.func.id in cm_classes:
-                        for tgt in sub.targets:
-                            if isinstance(tgt, ast.Name):
-                                cm_var_names.add(tgt.id)
-                elif isinstance(sub, ast.arg) and isinstance(getattr(sub, "annotation", None), ast.Name):
-                    if sub.annotation.id in cm_classes:
-                        cm_var_names.add(sub.arg)
-
         def _check_import(mod_name: str, imp_node: ast.AST) -> None:
             if not mod_name:
                 return
@@ -1796,33 +1777,9 @@ class AstAnalyzer:
                                 hint=f"Supported dunder methods: {SUPPORTED_DUNDERS_SUMMARY}.",
                             )
                         )
-            elif isinstance(node, ast.With):
-                for item in node.items:
-                    ctx = item.context_expr
-                    is_open_call = (
-                        isinstance(ctx, ast.Call)
-                        and isinstance(ctx.func, ast.Name)
-                        and ctx.func.id == "open"
-                    )
-                    is_custom_cm = (
-                        (isinstance(ctx, ast.Call) and isinstance(ctx.func, ast.Name) and ctx.func.id in cm_classes)
-                        or (isinstance(ctx, ast.Name) and ctx.id in cm_var_names)
-                    )
-                    if not is_open_call and not is_custom_cm:
-                        w_ln, w_col, w_end = self._ast_span(ctx)
-                        module.diagnostics.append(
-                            CompilerDiagnostic(
-                                severity="warning",
-                                code="W2004",
-                                message="Custom `with` context manager is not natively lowered (only `with open(...)` is compiled)",
-                                file_path=key,
-                                lineno=w_ln or ln,
-                                col_offset=w_col or col,
-                                end_col_offset=w_end,
-                                source_line=_line_at(w_ln or ln),
-                                hint="Call explicit setup/cleanup methods in `try ... finally`, or use `pyfasm64 bundle`.",
-                            )
-                        )
+            # Resolve with protocols in codegen after all imported classes are
+            # available. A per-file guess here incorrectly rejected imported
+            # and inherited managers under --strict (historical W2004).
             elif isinstance(node, ast.Import):
                 for alias in node.names:
                     _check_import(alias.name, alias if hasattr(alias, "lineno") else node)

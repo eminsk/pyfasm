@@ -744,8 +744,14 @@ _pyfasm_file_open:
     sub     rsp, 64
     and     rsp, -16
 
-    mov     rsi, rcx
     mov     rdi, rdx
+    call    _pyfasm_file_path_wide
+    test    rax, rax
+    jnz     .fo_path_ready
+    mov     rax, -1
+    jmp     .fo_open_done
+.fo_path_ready:
+    mov     rsi, rax
 
     mov     ebx, 'r'
     test    rdi, rdi
@@ -766,7 +772,7 @@ _pyfasm_file_open:
     mov     qword [rsp + 32], 3      ; OPEN_EXISTING
     mov     qword [rsp + 40], 80h    ; FILE_ATTRIBUTE_NORMAL
     mov     qword [rsp + 48], 0
-    call    [CreateFileA]
+    call    [CreateFileW]
     jmp     .fo_open_done
 
 .fo_mode_write:
@@ -777,7 +783,7 @@ _pyfasm_file_open:
     mov     qword [rsp + 32], 2      ; CREATE_ALWAYS
     mov     qword [rsp + 40], 80h    ; FILE_ATTRIBUTE_NORMAL
     mov     qword [rsp + 48], 0
-    call    [CreateFileA]
+    call    [CreateFileW]
     jmp     .fo_open_done
 
 .fo_mode_append:
@@ -788,7 +794,7 @@ _pyfasm_file_open:
     mov     qword [rsp + 32], 4      ; OPEN_ALWAYS
     mov     qword [rsp + 40], 80h    ; FILE_ATTRIBUTE_NORMAL
     mov     qword [rsp + 48], 0
-    call    [CreateFileA]
+    call    [CreateFileW]
     cmp     rax, -1
     je      .fo_open_done
     mov     rbx, rax
@@ -3754,18 +3760,24 @@ _pyfasm_map:
     sub     rsp, 32
     call    rax
     add     rsp, 32
+    test    edx, edx
+    jnz     .map_error
     jmp     .map_store_elt
 .map_plain_call:
     mov     rcx, [rbx + r13 * 8 + 8]
     sub     rsp, 32
     call    rsi
     add     rsp, 32
+    test    edx, edx
+    jnz     .map_error
 .map_store_elt:
     mov     [rdi + r13 * 8 + 8], rax
     inc     r13
     jmp     .map_loop
 .map_done:
     mov     rax, rdi
+    xor     edx, edx
+.map_error:
     lea     rsp, [rbp - 48]
     pop     r14
     pop     r13
@@ -3780,6 +3792,7 @@ _pyfasm_map:
     mov     ecx, 16
     call    _pyfasm_alloc
     mov     qword [rax], 0
+    xor     edx, edx
     lea     rsp, [rbp - 48]
     pop     r14
     pop     r13
@@ -3827,12 +3840,16 @@ _pyfasm_filter:
     sub     rsp, 32
     call    rax
     add     rsp, 32
+    test    edx, edx
+    jnz     .filt_error
     jmp     .filt_chk_res
 .filt_plain_call:
     mov     rcx, [rbx + r13 * 8 + 8]
     sub     rsp, 32
     call    rsi
     add     rsp, 32
+    test    edx, edx
+    jnz     .filt_error
 .filt_chk_res:
     test    rax, rax
     jz      .filt_skip
@@ -3845,6 +3862,8 @@ _pyfasm_filter:
 .filt_done:
     mov     [rdi], r14   ; stored filtered length
     mov     rax, rdi
+    xor     edx, edx
+.filt_error:
     lea     rsp, [rbp - 48]
     pop     r14
     pop     r13
@@ -3859,6 +3878,7 @@ _pyfasm_filter:
     mov     ecx, 16
     call    _pyfasm_alloc
     mov     qword [rax], 0
+    xor     edx, edx
     lea     rsp, [rbp - 48]
     pop     r14
     pop     r13
@@ -5582,10 +5602,10 @@ _pyfasm_functools_reduce:
     mov     r13, rdx                ; r13 = list
     xor     r14, r14
     test    r13, r13
-    jz      .red_ret_zero
+    jz      .red_empty
     mov     r14, [r13]
     test    r14, r14
-    jz      .red_ret_zero
+    jz      .red_empty
     test    r9, r9
     jnz     .red_with_init
     mov     r15, [r13 + 8]          ; acc = list[0]
@@ -5599,15 +5619,29 @@ _pyfasm_functools_reduce:
     jge     .red_done
     mov     rcx, r15                ; arg 0 = acc
     mov     rdx, [r13 + rbx * 8 + 8] ; arg 1 = item
+    mov     rax, 505946434C4F5355h ; PYFCLOSU
+    cmp     [r12], rax
+    jne     .red_plain
+    mov     r8, rdx                 ; closure arg 1 = item
+    mov     rdx, rcx                ; closure arg 0 = acc
+    mov     rcx, r12                ; hidden closure environment
+    call    qword [r12 + 8]
+    jmp     .red_checked
+.red_plain:
     call    r12
+.red_checked:
+    test    edx, edx
+    jnz     .red_exit               ; preserve original EDX/R8/R9
     mov     r15, rax                ; acc = result
     inc     rbx
     jmp     .red_loop
 .red_done:
     mov     rax, r15
+    xor     edx, edx                ; successful result, including a singleton
     jmp     .red_exit
-.red_ret_zero:
-    xor     eax, eax
+.red_empty:
+    mov     rax, r8                 ; empty list returns initial unchanged
+    xor     edx, edx
 .red_exit:
     add     rsp, 40
     pop     r15
@@ -6055,28 +6089,13 @@ _pyfasm_print_float_bits:
     jmp     _pyfasm_print_float
 
 _pyfasm_print_str_repr:
-    ; RCX = string pointer -> prints 'text' or None
     push    rbp
     mov     rbp, rsp
-    push    rbx
-    sub     rsp, 40
+    sub     rsp, 32
     and     rsp, -16
-    mov     rbx, rcx
-    test    rbx, rbx
-    jnz     .psr_nonnull
-    lea     rcx, [none_str]
+    call    _pyfasm_str_to_repr
+    mov     rcx, rax
     call    _pyfasm_print_str
-    jmp     .psr_done
-.psr_nonnull:
-    lea     rcx, [squote_str]
-    call    _pyfasm_print_str
-    mov     rcx, rbx
-    call    _pyfasm_print_str
-    lea     rcx, [squote_str]
-    call    _pyfasm_print_str
-.psr_done:
-    lea     rsp, [rbp - 8]
-    pop     rbx
     mov     rsp, rbp
     pop     rbp
     ret
@@ -6547,25 +6566,119 @@ _pyfasm_print_set_with:
     ret
 
 _pyfasm_str_to_repr:
-    ; RCX = string pointer -> RAX = heap string "'...'" or None
+    ; RCX = UTF-8 C string. Escape ASCII controls/quotes/backslashes.
     push    rbp
     mov     rbp, rsp
     push    rbx
+    push    rsi
+    push    rdi
+    push    r12
+    push    r13
     sub     rsp, 40
     and     rsp, -16
-    test    rcx, rcx
-    jnz     .strr_nonnull
-    lea     rax, [none_str]
+    mov     rbx, rcx
+    test    rbx, rbx
+    jz      .strr_null
+    xor     ecx, ecx
+    xor     r8d, r8d
+    xor     r9d, r9d
+.strr_scan:
+    movzx   edx, byte [rbx + rcx]
+    test    dl, dl
+    jz      .strr_quote
+    cmp     dl, 39
+    jne     .strr_scan_double
+    mov     r8d, 1
+.strr_scan_double:
+    cmp     dl, 34
+    jne     .strr_scan_next
+    mov     r9d, 1
+.strr_scan_next:
+    inc     rcx
+    jmp     .strr_scan
+.strr_quote:
+    mov     r13d, 39
+    test    r8d, r8d
+    jz      .strr_alloc
+    test    r9d, r9d
+    jnz     .strr_alloc
+    mov     r13d, 34
+.strr_alloc:
+    lea     rcx, [rcx * 4 + 3]
+    call    _pyfasm_alloc
+    mov     r12, rax
+    mov     rdi, rax
+    mov     rsi, rbx
+    mov     [rdi], r13b
+    inc     rdi
+.strr_copy:
+    movzx   eax, byte [rsi]
+    inc     rsi
+    test    al, al
+    jz      .strr_finish
+    cmp     al, r13b
+    je      .strr_escape
+    cmp     al, 92
+    je      .strr_escape
+    cmp     al, 9
+    je      .strr_tab
+    cmp     al, 10
+    je      .strr_newline
+    cmp     al, 13
+    je      .strr_cr
+    cmp     al, 32
+    jb      .strr_hex
+    cmp     al, 127
+    je      .strr_hex
+    mov     [rdi], al
+    inc     rdi
+    jmp     .strr_copy
+.strr_tab:
+    mov     al, 't'
+    jmp     .strr_escape
+.strr_newline:
+    mov     al, 'n'
+    jmp     .strr_escape
+.strr_cr:
+    mov     al, 'r'
+.strr_escape:
+    mov     byte [rdi], 92
+    mov     [rdi + 1], al
+    add     rdi, 2
+    jmp     .strr_copy
+.strr_hex:
+    mov     byte [rdi], 92
+    mov     byte [rdi + 1], 'x'
+    mov     edx, eax
+    shr     eax, 4
+    and     edx, 15
+    add     al, '0'
+    cmp     al, '9'
+    jbe     .strr_high_digit
+    add     al, 39
+.strr_high_digit:
+    mov     [rdi + 2], al
+    add     dl, '0'
+    cmp     dl, '9'
+    jbe     .strr_low_digit
+    add     dl, 39
+.strr_low_digit:
+    mov     [rdi + 3], dl
+    add     rdi, 4
+    jmp     .strr_copy
+.strr_finish:
+    mov     [rdi], r13b
+    mov     byte [rdi + 1], 0
+    mov     rax, r12
     jmp     .strr_done
-.strr_nonnull:
-    mov     rdx, rcx
-    lea     rcx, [squote_str]
-    call    _pyfasm_str_concat
-    mov     rcx, rax
-    lea     rdx, [squote_str]
-    call    _pyfasm_str_concat
+.strr_null:
+    lea     rax, [none_str]
 .strr_done:
-    lea     rsp, [rbp - 8]
+    lea     rsp, [rbp - 40]
+    pop     r13
+    pop     r12
+    pop     rdi
+    pop     rsi
     pop     rbx
     mov     rsp, rbp
     pop     rbp
@@ -7638,8 +7751,16 @@ _pyfasm_spawn_thread:
     mov     rbp, rsp
     sub     rsp, 48                 ; 32 bytes shadow + 16 bytes for 5th and 6th args
     and     rsp, -16
-    mov     r8, rcx                 ; lpStartAddress = target function
-    mov     r9, rdx                 ; lpParameter = param
+    mov     [rsp + 32], rcx
+    mov     [rsp + 40], rdx
+    mov     ecx, 16
+    call    _pyfasm_alloc
+    mov     r10, [rsp + 32]
+    mov     [rax], r10
+    mov     r10, [rsp + 40]
+    mov     [rax + 8], r10
+    lea     r8, [_pyfasm_checked_thread_start]
+    mov     r9, rax                 ; private target/parameter record
     xor     ecx, ecx                ; lpThreadAttributes = NULL
     xor     edx, edx                ; dwStackSize = 0
     mov     qword [rsp + 32], 0     ; dwCreationFlags = 0
@@ -11571,6 +11692,8 @@ _pyfasm_invoke_cb:
     mov     rcx, rbx
     mov     rdx, rsi
     call    qword [rbx + 8]
+    test    edx, edx
+    jnz     _pyfasm_unhandled_native_exception
     jmp     .icb_done
 
 .icb_plain:
@@ -11579,11 +11702,15 @@ _pyfasm_invoke_cb:
     mov     rcx, rsi
     mov     rdx, r8
     call    rbx
+    test    edx, edx
+    jnz     _pyfasm_unhandled_native_exception
     jmp     .icb_done
 .icb_no_arg:
     mov     rcx, [_pyfasm_last_gui_instance]
     mov     rdx, r8
     call    rbx
+    test    edx, edx
+    jnz     _pyfasm_unhandled_native_exception
     jmp     .icb_done
 
 .icb_zero:
@@ -13070,7 +13197,14 @@ section '.idata' import data readable writeable
            GetStdHandle, 'GetStdHandle', \\
            WriteFile, 'WriteFile', \\
            ReadFile, 'ReadFile', \\
+           CreateFileW, 'CreateFileW', \\
            CreateFileA, 'CreateFileA', \\
+           TlsAlloc, 'TlsAlloc', \\
+           TlsGetValue, 'TlsGetValue', \\
+           TlsSetValue, 'TlsSetValue', \\
+           TlsFree, 'TlsFree', \\
+           SetLastError, 'SetLastError', \\
+           GetLastError, 'GetLastError', \\
            GetFileSize, 'GetFileSize', \\
            SetFilePointer, 'SetFilePointer', \\
            GetTickCount64, 'GetTickCount64', \\
@@ -13753,8 +13887,14 @@ _pyfasm_file_open:
     sub     rsp, 64
     and     rsp, -16
 
-    mov     rsi, rcx
     mov     rdi, rdx
+    call    _pyfasm_file_path_wide
+    test    rax, rax
+    jnz     .fo_path_ready
+    mov     rax, -1
+    jmp     .fo_open_done
+.fo_path_ready:
+    mov     rsi, rax
 
     mov     ebx, 'r'
     test    rdi, rdi
@@ -13775,7 +13915,7 @@ _pyfasm_file_open:
     mov     qword [rsp + 32], 3      ; OPEN_EXISTING
     mov     qword [rsp + 40], 80h    ; FILE_ATTRIBUTE_NORMAL
     mov     qword [rsp + 48], 0
-    call    [CreateFileA]
+    call    [CreateFileW]
     jmp     .fo_open_done
 
 .fo_mode_write:
@@ -13786,7 +13926,7 @@ _pyfasm_file_open:
     mov     qword [rsp + 32], 2      ; CREATE_ALWAYS
     mov     qword [rsp + 40], 80h    ; FILE_ATTRIBUTE_NORMAL
     mov     qword [rsp + 48], 0
-    call    [CreateFileA]
+    call    [CreateFileW]
     jmp     .fo_open_done
 
 .fo_mode_append:
@@ -13797,7 +13937,7 @@ _pyfasm_file_open:
     mov     qword [rsp + 32], 4      ; OPEN_ALWAYS
     mov     qword [rsp + 40], 80h    ; FILE_ATTRIBUTE_NORMAL
     mov     qword [rsp + 48], 0
-    call    [CreateFileA]
+    call    [CreateFileW]
     cmp     rax, -1
     je      .fo_open_done
     mov     rbx, rax
@@ -16090,18 +16230,24 @@ _pyfasm_map:
     sub     rsp, 32
     call    rax
     add     rsp, 32
+    test    edx, edx
+    jnz     .map_error
     jmp     .map_store_elt
 .map_plain_call:
     mov     rcx, [rbx + r13 * 8 + 8]
     sub     rsp, 32
     call    rsi
     add     rsp, 32
+    test    edx, edx
+    jnz     .map_error
 .map_store_elt:
     mov     [rdi + r13 * 8 + 8], rax
     inc     r13
     jmp     .map_loop
 .map_done:
     mov     rax, rdi
+    xor     edx, edx
+.map_error:
     lea     rsp, [rbp - 48]
     pop     r14
     pop     r13
@@ -16116,6 +16262,7 @@ _pyfasm_map:
     mov     ecx, 16
     call    _pyfasm_alloc
     mov     qword [rax], 0
+    xor     edx, edx
     lea     rsp, [rbp - 48]
     pop     r14
     pop     r13
@@ -16163,12 +16310,16 @@ _pyfasm_filter:
     sub     rsp, 32
     call    rax
     add     rsp, 32
+    test    edx, edx
+    jnz     .filt_error
     jmp     .filt_chk_res
 .filt_plain_call:
     mov     rcx, [rbx + r13 * 8 + 8]
     sub     rsp, 32
     call    rsi
     add     rsp, 32
+    test    edx, edx
+    jnz     .filt_error
 .filt_chk_res:
     test    rax, rax
     jz      .filt_skip
@@ -16181,6 +16332,8 @@ _pyfasm_filter:
 .filt_done:
     mov     [rdi], r14   ; stored filtered length
     mov     rax, rdi
+    xor     edx, edx
+.filt_error:
     lea     rsp, [rbp - 48]
     pop     r14
     pop     r13
@@ -16195,6 +16348,7 @@ _pyfasm_filter:
     mov     ecx, 16
     call    _pyfasm_alloc
     mov     qword [rax], 0
+    xor     edx, edx
     lea     rsp, [rbp - 48]
     pop     r14
     pop     r13
@@ -17918,10 +18072,10 @@ _pyfasm_functools_reduce:
     mov     r13, rdx                ; r13 = list
     xor     r14, r14
     test    r13, r13
-    jz      .red_ret_zero
+    jz      .red_empty
     mov     r14, [r13]
     test    r14, r14
-    jz      .red_ret_zero
+    jz      .red_empty
     test    r9, r9
     jnz     .red_with_init
     mov     r15, [r13 + 8]          ; acc = list[0]
@@ -17935,15 +18089,29 @@ _pyfasm_functools_reduce:
     jge     .red_done
     mov     rcx, r15                ; arg 0 = acc
     mov     rdx, [r13 + rbx * 8 + 8] ; arg 1 = item
+    mov     rax, 505946434C4F5355h ; PYFCLOSU
+    cmp     [r12], rax
+    jne     .red_plain
+    mov     r8, rdx                 ; closure arg 1 = item
+    mov     rdx, rcx                ; closure arg 0 = acc
+    mov     rcx, r12                ; hidden closure environment
+    call    qword [r12 + 8]
+    jmp     .red_checked
+.red_plain:
     call    r12
+.red_checked:
+    test    edx, edx
+    jnz     .red_exit               ; preserve original EDX/R8/R9
     mov     r15, rax                ; acc = result
     inc     rbx
     jmp     .red_loop
 .red_done:
     mov     rax, r15
+    xor     edx, edx                ; successful result, including a singleton
     jmp     .red_exit
-.red_ret_zero:
-    xor     eax, eax
+.red_empty:
+    mov     rax, r8                 ; empty list returns initial unchanged
+    xor     edx, edx
 .red_exit:
     add     rsp, 40
     pop     r15
@@ -18373,28 +18541,13 @@ _pyfasm_print_float_bits:
     jmp     _pyfasm_print_float
 
 _pyfasm_print_str_repr:
-    ; RCX = string pointer -> prints 'text' or None
     push    rbp
     mov     rbp, rsp
-    push    rbx
-    sub     rsp, 40
+    sub     rsp, 32
     and     rsp, -16
-    mov     rbx, rcx
-    test    rbx, rbx
-    jnz     .psr_nonnull
-    lea     rcx, [none_str]
+    call    _pyfasm_str_to_repr
+    mov     rcx, rax
     call    _pyfasm_print_str
-    jmp     .psr_done
-.psr_nonnull:
-    lea     rcx, [squote_str]
-    call    _pyfasm_print_str
-    mov     rcx, rbx
-    call    _pyfasm_print_str
-    lea     rcx, [squote_str]
-    call    _pyfasm_print_str
-.psr_done:
-    lea     rsp, [rbp - 8]
-    pop     rbx
     mov     rsp, rbp
     pop     rbp
     ret
@@ -18865,25 +19018,119 @@ _pyfasm_print_set_with:
     ret
 
 _pyfasm_str_to_repr:
-    ; RCX = string pointer -> RAX = heap string "'...'" or None
+    ; RCX = UTF-8 C string. Escape ASCII controls/quotes/backslashes.
     push    rbp
     mov     rbp, rsp
     push    rbx
+    push    rsi
+    push    rdi
+    push    r12
+    push    r13
     sub     rsp, 40
     and     rsp, -16
-    test    rcx, rcx
-    jnz     .strr_nonnull
-    lea     rax, [none_str]
+    mov     rbx, rcx
+    test    rbx, rbx
+    jz      .strr_null
+    xor     ecx, ecx
+    xor     r8d, r8d
+    xor     r9d, r9d
+.strr_scan:
+    movzx   edx, byte [rbx + rcx]
+    test    dl, dl
+    jz      .strr_quote
+    cmp     dl, 39
+    jne     .strr_scan_double
+    mov     r8d, 1
+.strr_scan_double:
+    cmp     dl, 34
+    jne     .strr_scan_next
+    mov     r9d, 1
+.strr_scan_next:
+    inc     rcx
+    jmp     .strr_scan
+.strr_quote:
+    mov     r13d, 39
+    test    r8d, r8d
+    jz      .strr_alloc
+    test    r9d, r9d
+    jnz     .strr_alloc
+    mov     r13d, 34
+.strr_alloc:
+    lea     rcx, [rcx * 4 + 3]
+    call    _pyfasm_alloc
+    mov     r12, rax
+    mov     rdi, rax
+    mov     rsi, rbx
+    mov     [rdi], r13b
+    inc     rdi
+.strr_copy:
+    movzx   eax, byte [rsi]
+    inc     rsi
+    test    al, al
+    jz      .strr_finish
+    cmp     al, r13b
+    je      .strr_escape
+    cmp     al, 92
+    je      .strr_escape
+    cmp     al, 9
+    je      .strr_tab
+    cmp     al, 10
+    je      .strr_newline
+    cmp     al, 13
+    je      .strr_cr
+    cmp     al, 32
+    jb      .strr_hex
+    cmp     al, 127
+    je      .strr_hex
+    mov     [rdi], al
+    inc     rdi
+    jmp     .strr_copy
+.strr_tab:
+    mov     al, 't'
+    jmp     .strr_escape
+.strr_newline:
+    mov     al, 'n'
+    jmp     .strr_escape
+.strr_cr:
+    mov     al, 'r'
+.strr_escape:
+    mov     byte [rdi], 92
+    mov     [rdi + 1], al
+    add     rdi, 2
+    jmp     .strr_copy
+.strr_hex:
+    mov     byte [rdi], 92
+    mov     byte [rdi + 1], 'x'
+    mov     edx, eax
+    shr     eax, 4
+    and     edx, 15
+    add     al, '0'
+    cmp     al, '9'
+    jbe     .strr_high_digit
+    add     al, 39
+.strr_high_digit:
+    mov     [rdi + 2], al
+    add     dl, '0'
+    cmp     dl, '9'
+    jbe     .strr_low_digit
+    add     dl, 39
+.strr_low_digit:
+    mov     [rdi + 3], dl
+    add     rdi, 4
+    jmp     .strr_copy
+.strr_finish:
+    mov     [rdi], r13b
+    mov     byte [rdi + 1], 0
+    mov     rax, r12
     jmp     .strr_done
-.strr_nonnull:
-    mov     rdx, rcx
-    lea     rcx, [squote_str]
-    call    _pyfasm_str_concat
-    mov     rcx, rax
-    lea     rdx, [squote_str]
-    call    _pyfasm_str_concat
+.strr_null:
+    lea     rax, [none_str]
 .strr_done:
-    lea     rsp, [rbp - 8]
+    lea     rsp, [rbp - 40]
+    pop     r13
+    pop     r12
+    pop     rdi
+    pop     rsi
     pop     rbx
     mov     rsp, rbp
     pop     rbp
@@ -19956,8 +20203,16 @@ _pyfasm_spawn_thread:
     mov     rbp, rsp
     sub     rsp, 48                 ; 32 bytes shadow + 16 bytes for 5th and 6th args
     and     rsp, -16
-    mov     r8, rcx                 ; lpStartAddress = target function
-    mov     r9, rdx                 ; lpParameter = param
+    mov     [rsp + 32], rcx
+    mov     [rsp + 40], rdx
+    mov     ecx, 16
+    call    _pyfasm_alloc
+    mov     r10, [rsp + 32]
+    mov     [rax], r10
+    mov     r10, [rsp + 40]
+    mov     [rax + 8], r10
+    lea     r8, [_pyfasm_checked_thread_start]
+    mov     r9, rax                 ; private target/parameter record
     xor     ecx, ecx                ; lpThreadAttributes = NULL
     xor     edx, edx                ; dwStackSize = 0
     mov     qword [rsp + 32], 0     ; dwCreationFlags = 0
@@ -20956,7 +21211,14 @@ section '.idata' import data readable writeable
            GetStdHandle, 'GetStdHandle', \\
            WriteFile, 'WriteFile', \\
            ReadFile, 'ReadFile', \\
+           CreateFileW, 'CreateFileW', \\
            CreateFileA, 'CreateFileA', \\
+           TlsAlloc, 'TlsAlloc', \\
+           TlsGetValue, 'TlsGetValue', \\
+           TlsSetValue, 'TlsSetValue', \\
+           TlsFree, 'TlsFree', \\
+           SetLastError, 'SetLastError', \\
+           GetLastError, 'GetLastError', \\
            GetFileSize, 'GetFileSize', \\
            SetFilePointer, 'SetFilePointer', \\
            GetTickCount64, 'GetTickCount64', \\
@@ -20991,7 +21253,14 @@ section '.idata' import data readable writeable
            GetStdHandle, 'GetStdHandle', \\
            WriteFile, 'WriteFile', \\
            ReadFile, 'ReadFile', \\
+           CreateFileW, 'CreateFileW', \\
            CreateFileA, 'CreateFileA', \\
+           TlsAlloc, 'TlsAlloc', \\
+           TlsGetValue, 'TlsGetValue', \\
+           TlsSetValue, 'TlsSetValue', \\
+           TlsFree, 'TlsFree', \\
+           SetLastError, 'SetLastError', \\
+           GetLastError, 'GetLastError', \\
            GetFileSize, 'GetFileSize', \\
            SetFilePointer, 'SetFilePointer', \\
            GetTickCount64, 'GetTickCount64', \\
@@ -24540,7 +24809,8 @@ def get_win64_runtime_data(features: Optional[Set[str]] = None) -> str:
     if needs_http:
         from .runtime_win64_http import WIN64_HTTP_RUNTIME_DATA
         data += "\n" + WIN64_HTTP_RUNTIME_DATA
-    return data
+    from .runtime_context_x64 import get_context_x64_data
+    return data + get_context_x64_data()
 
 
 def get_win64_runtime_code(features: Optional[Set[str]] = None) -> str:
@@ -24568,7 +24838,10 @@ def get_win64_runtime_code(features: Optional[Set[str]] = None) -> str:
     if needs_http:
         from .runtime_win64_http import WIN64_HTTP_RUNTIME_CODE
         code += "\n" + WIN64_HTTP_RUNTIME_CODE
-    return code
+    from .runtime_exception_x64 import get_exception_x64_code
+    from .runtime_file_x64 import get_file_x64_code
+    from .runtime_context_x64 import get_context_x64_code
+    return code + "\n" + get_exception_x64_code() + "\n" + get_file_x64_code() + "\n" + get_context_x64_code()
 
 
 def get_win64_runtime_imports(features: Optional[Set[str]] = None) -> str:

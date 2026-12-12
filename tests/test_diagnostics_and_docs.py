@@ -145,7 +145,8 @@ def test_warnings_and_strict_mode_promotion(tmp_path: Path):
     assert isinstance(rep_default, DiagnosticReport)
     assert all(isinstance(d, CompilerDiagnostic) for d in rep_default.items)
     warn_codes = {d.code for d in rep_default.warnings}
-    assert {"W2004", "W2005", "W2006"}.issubset(warn_codes)
+    assert {"W2005", "W2006"}.issubset(warn_codes)
+    assert "E3005" in {d.code for d in rep_default.errors}
     assert "E3001" in {d.code for d in rep_default.errors}
     formatted_warn = rep_default.format_all()
     assert "warning[W2005]" in formatted_warn
@@ -154,7 +155,7 @@ def test_warnings_and_strict_mode_promotion(tmp_path: Path):
     ok_strict, rep_strict = compiler.check_file(str(src), target="win64", strict=True)
     assert not ok_strict
     err_codes = {d.code for d in rep_strict.errors}
-    assert {"E2004", "E2005", "E2006", "E3001"}.issubset(err_codes)
+    assert {"E2005", "E2006", "E3001", "E3005"}.issubset(err_codes)
 
     ok_compile_strict, _, log_strict = compiler.compile_file(
         str(src), target="win64", keep_asm=False, strict=True

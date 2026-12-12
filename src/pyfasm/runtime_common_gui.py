@@ -277,21 +277,29 @@ _pyfasm_invoke_cb:
     sub     rsp, 32
     and     rsp, -16
     test    rcx, rcx
-    jz      .icb_d
+    jz      .icb_noop
     cmp     rcx, 4096
-    jb      .icb_d
+    jb      .icb_noop
     mov     r10, 505946434C4F5355h  ; 'PYFCLOSU'
     cmp     [rcx], r10
     jne     .icb_plain
     mov     rax, [rcx + 8]
     test    rax, rax
-    jz      .icb_d
+    jz      .icb_noop
     call    rax
+    test    edx, edx
+    jnz     _pyfasm_unhandled_native_exception
     jmp     .icb_d
 .icb_plain:
     mov     rax, rcx
     mov     rcx, rdx
     call    rax
+    test    edx, edx
+    jnz     _pyfasm_unhandled_native_exception
+.icb_done:
+    jmp     .icb_d
+.icb_noop:
+    xor     edx, edx
 .icb_d:
     mov     rsp, rbp
     pop     rbp

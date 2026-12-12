@@ -115,6 +115,8 @@ _pyfasm_gen_to_list:
     je      .gtl_build
     mov     rcx, r12
     call    _pyfasm_gen_next
+    test    edx, edx
+    jnz     .gtl_error
     cmp     qword [r12 + 16], 1
     je      .gtl_build
     mov     rbx, rax                ; yielded item
@@ -156,6 +158,8 @@ _pyfasm_gen_to_list:
     call    _pyfasm_list_create
 
 .gtl_done:
+    xor     edx, edx             ; successful materialization
+.gtl_error:
     lea     rsp, [rbp - 56]
     pop     r15
     pop     r14
@@ -2747,6 +2751,85 @@ _pyfasm_str_order:
     ret
 .so_eq:
     xor     eax, eax
+    ret
+
+_pyfasm_sort_copy:
+    ; RCX = flat sequence descriptor -> RAX = independent list descriptor.
+    push    rbx
+    push    rsi
+    sub     rsp, 40
+    mov     rsi, rcx
+    mov     rbx, [rsi]
+    lea     rcx, [rbx * 8 + 8]
+    call    _pyfasm_alloc
+    mov     [rax], rbx
+    xor     ecx, ecx
+.scp_loop:
+    cmp     rcx, rbx
+    jae     .scp_done
+    mov     rdx, [rsi + rcx * 8 + 8]
+    mov     [rax + rcx * 8 + 8], rdx
+    inc     rcx
+    jmp     .scp_loop
+.scp_done:
+    add     rsp, 40
+    pop     rsi
+    pop     rbx
+    ret
+
+_pyfasm_list_sort_int:
+    ; RCX = flat int64/bool list -> RAX = list. Never guess pointer tags.
+    mov     rax, rcx
+    mov     r11, [rcx]
+    mov     r8, 1
+.lsi_outer:
+    cmp     r8, r11
+    jae     .lsi_done
+    mov     r9, [rcx + r8 * 8 + 8]
+    mov     r10, r8
+.lsi_inner:
+    test    r10, r10
+    jz      .lsi_place
+    mov     rdx, [rcx + r10 * 8]
+    cmp     rdx, r9
+    jle     .lsi_place
+    mov     [rcx + r10 * 8 + 8], rdx
+    dec     r10
+    jmp     .lsi_inner
+.lsi_place:
+    mov     [rcx + r10 * 8 + 8], r9
+    inc     r8
+    jmp     .lsi_outer
+.lsi_done:
+    ret
+
+_pyfasm_list_sort_float:
+    ; RCX = flat float64 list -> RAX = list. Preserve order for equal values/NaNs.
+    mov     rax, rcx
+    mov     r11, [rcx]
+    mov     r8, 1
+.lsf_outer:
+    cmp     r8, r11
+    jae     .lsf_done
+    mov     r9, [rcx + r8 * 8 + 8]
+    mov     r10, r8
+.lsf_inner:
+    test    r10, r10
+    jz      .lsf_place
+    mov     rdx, [rcx + r10 * 8]
+    movq    xmm0, rdx
+    movq    xmm1, r9
+    ucomisd xmm0, xmm1
+    jp      .lsf_place
+    jbe     .lsf_place
+    mov     [rcx + r10 * 8 + 8], rdx
+    dec     r10
+    jmp     .lsf_inner
+.lsf_place:
+    mov     [rcx + r10 * 8 + 8], r9
+    inc     r8
+    jmp     .lsf_outer
+.lsf_done:
     ret
 
 _pyfasm_list_sort_str:
