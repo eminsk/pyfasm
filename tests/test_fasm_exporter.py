@@ -95,7 +95,7 @@ def test_cli_docs(capsys):
     res = main()
     assert res == 0
     captured = capsys.readouterr()
-    assert "PyFASM64: Universal Python-to-Pure FASM" in captured.out
+    assert "PyFASM64: Python-to-Pure-FASM x86_64 Compiler (Checked Subset)" in captured.out
     assert "What's New in v0.1.14" in captured.out
 
     # Test Russian docs
@@ -103,7 +103,7 @@ def test_cli_docs(capsys):
     res_ru = main()
     assert res_ru == 0
     captured_ru = capsys.readouterr()
-    assert "PyFASM64: Универсальный нативный компилятор Python" in captured_ru.out
+    assert "PyFASM64: Компилятор Python в FASM x86_64 (проверяемое подмножество)" in captured_ru.out
     assert "Что нового в v0.1.14" in captured_ru.out
 
 

@@ -28,7 +28,10 @@ PyFASM64 runs static type inference (`AstAnalyzer` + `X64CodeGen`), defaulting u
 * **Functions & Closures**: defaults, keyword arguments, recursion (16-byte stack aligned), 0–20+ arguments, real lexical closures (capturing lambdas and nested `def` functions including recursive and mutually-recursive nested `def`s, capturing recursive closures, and function-alias type inference, usable directly, indirectly, and with `map()`/`filter()`), first-class functions & lambdas.
 * **Control Flow**: `if`/`elif`/`else`, `while`/`for ... else`, `break`, `continue`, chained comparisons (`0 <= x < 10`), walrus operator (`:=`), `assert`, structural pattern matching (`match`/`case`), `try`/`except`/`finally`/`raise`.
 * **Generators & Comprehensions**: `yield`, `yield from`, generator expressions `(x * 2 for x in seq if ...)`, list/dict/set comprehensions.
-* **No-GIL Multithreading**: `spawn_thread(worker, param)`, `wait_thread(handle)`, `atomic_add(ptr, val)`, `atomic_sub(ptr, val)`, `get_tick_count()`, `sleep_ms(ms)`.
+* **Experimental native threading APIs**: `spawn_thread(worker, param)`,
+  `wait_thread(handle)`, `atomic_add(ptr, val)`, `atomic_sub(ptr, val)`,
+  `get_tick_count()`, `sleep_ms(ms)`. These APIs do not by themselves establish
+  a general No-GIL or data-race-free execution model.
 
 ---
 
@@ -62,7 +65,7 @@ PyFASM64 runs static type inference (`AstAnalyzer` + `X64CodeGen`), defaulting u
    Discovered automatically when they contain pure `.py` modules without compiled `.pyd`/`.so` extensions and use supported Python constructs.
 3. **Built-in / Natively Adapted Modules**:
    * **Stdlib subset**: `math` (`gcd`, `lcm`, `isqrt`, `factorial`), `json` (`json.loads`), `bisect` (`bisect`, `bisect_left`, `bisect_right`), `heapq` (`heappush`, `heappop`, `heapify`, `heapreplace`), `itertools` (`chain`, `accumulate`, `pairwise`), `functools` (`reduce`), `re` (basic match helpers), `with open(...)` file I/O.
-   * **Ecosystem adapters**: `requests.get(...).json()`, `bs4.BeautifulSoup`, `darkdetect` (`isDark()`, `isLight()`, `theme()`), `numpy` (`zeros`, `ones`, `matmul`, `flatnonzero` / NanoGEMM SIMD), native Win32 GUI/tray backends (`tkinter`, `customtkinter`, `PyQt5`, `PyQt6`, `PySide6`, `flet`, `pystray`), native Win32 GDI 2D engine (`pygame`), and native Winsock2 HTTP/1.1 + JSON server (`fastapi`, `uvicorn` with `APIRouter`, path/query/body parameters, await-free `async def` routes, `HTMLResponse`/`PlainTextResponse`/`JSONResponse`, and `/openapi.json`).
+    * **Ecosystem adapters**: selected operation-level paths for `requests.get(...).json()`, `bs4.BeautifulSoup`, `darkdetect` (`isDark()`, `isLight()`, `theme()`), `numpy` (`zeros`, `ones`, `matmul`, `flatnonzero` / NanoGEMM SIMD), native Win32 GUI/tray backends (`tkinter`, `customtkinter`, `PyQt5`, `PyQt6`, `PySide6`, `flet`, `pystray`), native Win32 GDI 2D engine (`pygame`), and native Winsock2 HTTP/1.1 + JSON server (`fastapi`, `uvicorn` with `APIRouter`, path/query/body parameters, await-free `async def` routes, `HTMLResponse`/`PlainTextResponse`/`JSONResponse`, and `/openapi.json`). These entries do not claim whole-library compatibility; validate the exact operation on the target OS.
 4. **Unsupported External / C-Extension Libraries (`W2005` / `E2005` in `--strict`)**:
    Frameworks such as `asyncio`, `pandas`, `torch`, `tensorflow`, `scipy`, `matplotlib`, `cv2`, `sqlite3`, `flask`, `django`, `aiohttp`, `playwright`, `selenium`, `cryptography`, `pydantic`, `multiprocessing`, `subprocess`, `socket`, `datetime`, `decimal`, etc. cannot be AOT-compiled directly into FASM in standalone `compile` mode.
 
@@ -89,6 +92,6 @@ Running `pyfasm64 check` or `pyfasm64 compile` flags these immediately instead o
 
 | Use Case | Recommended Mode |
 | :--- | :--- |
-| Native CLI, math/algo engine, No-GIL threads, bare-metal, minimal binary (few KB) | `pyfasm64 compile app/ --strict` |
+| Native CLI and math/algo subset; threading and bare-metal paths are experimental | `pyfasm64 compile app/ --strict` |
 | Accelerating hotspots for an existing CPython/PyTorch/FastAPI backend | `pyfasm64 compile kernel.py --target dll` + `ctypes.CDLL(...)` |
 | Full Python GUI/web/automation project using C-extensions & full stdlib | `pyfasm64 bundle app/ -e app/main.py --include-venv` |

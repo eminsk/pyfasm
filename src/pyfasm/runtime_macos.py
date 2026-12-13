@@ -10,44 +10,103 @@ def get_macos_runtime_header() -> str:
     """Returns the FASM Mach-O 64-bit executable header and load commands."""
     return """format binary as 'macho'
 use64
+org 0x400000
 
 mach_header:
     dd 0xFEEDFACF           ; magic: MH_MAGIC_64
     dd 0x01000007           ; cputype: CPU_TYPE_X86_64
-    dd 0x80000003           ; cpusubtype: CPU_SUBTYPE_LIB64 | CPU_SUBTYPE_I386_ALL
+    dd 0x00000003           ; cpusubtype: CPU_SUBTYPE_X86_64_ALL
     dd 0x00000002           ; filetype: MH_EXECUTE
-    dd 2                    ; ncmds: 2 commands (LC_SEGMENT_64 + LC_UNIXTHREAD)
+    dd 6                    ; ncmds: __PAGEZERO + __TEXT + __DATA + __LINKEDIT + LC_BUILD_VERSION + LC_UNIXTHREAD
     dd sizeof_cmds          ; sizeofcmds
-    dd 0x00200001           ; flags: MH_NOUNDEFS | MH_PIE
+    ; Standalone static non-PIE x86_64 image: fixed < 2GB VAs via org 0x400000, no dyld.
+    dd 0x00000001           ; flags: MH_NOUNDEFS
     dd 0                    ; reserved
 
 commands_start:
+lc_segment_pagezero:
+    dd 0x19                 ; cmd: LC_SEGMENT_64
+    dd 72                   ; cmdsize
+    db '__PAGEZERO', 0,0,0,0,0,0 ; segname (16 bytes)
+    dq 0                    ; vmaddr
+    dq mach_header          ; vmsize (4MB guard page)
+    dq 0                    ; fileoff
+    dq 0                    ; filesize
+    dd 0                    ; maxprot: ---
+    dd 0                    ; initprot: ---
+    dd 0                    ; nsects
+    dd 0                    ; flags
+
 lc_segment_text:
     dd 0x19                 ; cmd: LC_SEGMENT_64
-    dd 72 + 80              ; cmdsize: 72 + 80
+    dd 72 + 80              ; cmdsize
     db '__TEXT', 0,0,0,0,0,0,0,0,0,0 ; segname (16 bytes)
-    dq 0x100000000          ; vmaddr
-    dq ((file_size + 4095) / 4096) * 4096 ; vmsize (page-aligned)
+    dq mach_header          ; vmaddr (0x400000)
+    dq _pyfasm_data_start - mach_header ; vmsize (16KB page-aligned)
     dq 0                    ; fileoff
-    dq file_size            ; filesize
-    dd 7                    ; maxprot: rwx
-    dd 7                    ; initprot: rwx (data + code live in __TEXT)
+    dq _pyfasm_data_start - mach_header ; filesize
+    dd 5                    ; maxprot: r-x
+    dd 5                    ; initprot: r-x
     dd 1                    ; nsects: 1
     dd 0                    ; flags
 
 sect_text:
     db '__text', 0,0,0,0,0,0,0,0,0,0 ; sectname (16 bytes)
     db '__TEXT', 0,0,0,0,0,0,0,0,0,0 ; segname (16 bytes)
-    dq 0x100000000 + code_start ; addr
-    dq code_size            ; size
-    dd code_start           ; offset
+    dq code_start           ; addr
+    dq _pyfasm_code_end - code_start ; size
+    dd code_start - mach_header ; offset
     dd 4                    ; align (2^4 = 16)
     dd 0                    ; reloff
     dd 0                    ; nreloc
     dd 0x80000400           ; flags: S_REGULAR | S_ATTR_SOME_INSTRUCTIONS | S_ATTR_PURE_INSTRUCTIONS
-    dd 0                    ; reserved1
-    dd 0                    ; reserved2
-    dd 0                    ; reserved3
+    dd 0, 0, 0              ; reserved1, reserved2, reserved3
+
+lc_segment_data:
+    dd 0x19                 ; cmd: LC_SEGMENT_64
+    dd 72 + 80              ; cmdsize
+    db '__DATA', 0,0,0,0,0,0,0,0,0,0 ; segname (16 bytes)
+    dq _pyfasm_data_start   ; vmaddr
+    dq _pyfasm_linkedit_start - _pyfasm_data_start ; vmsize (16KB page-aligned)
+    dq _pyfasm_data_start - mach_header ; fileoff
+    dq _pyfasm_linkedit_start - _pyfasm_data_start ; filesize
+    dd 3                    ; maxprot: rw-
+    dd 3                    ; initprot: rw-
+    dd 1                    ; nsects: 1
+    dd 0                    ; flags
+
+sect_data:
+    db '__data', 0,0,0,0,0,0,0,0,0,0 ; sectname (16 bytes)
+    db '__DATA', 0,0,0,0,0,0,0,0,0,0 ; segname (16 bytes)
+    dq _pyfasm_data_start   ; addr
+    dq _pyfasm_data_end - _pyfasm_data_start ; size
+    dd _pyfasm_data_start - mach_header ; offset
+    dd 4                    ; align (2^4 = 16)
+    dd 0                    ; reloff
+    dd 0                    ; nreloc
+    dd 0                    ; flags: S_REGULAR
+    dd 0, 0, 0              ; reserved1, reserved2, reserved3
+
+lc_segment_linkedit:
+    dd 0x19                 ; cmd: LC_SEGMENT_64
+    dd 72                   ; cmdsize
+    db '__LINKEDIT', 0,0,0,0,0,0 ; segname (16 bytes)
+    dq _pyfasm_linkedit_start ; vmaddr
+    dq 0x4000               ; vmsize (16KB page-aligned)
+    dq _pyfasm_linkedit_start - mach_header ; fileoff
+    dq _pyfasm_file_end - _pyfasm_linkedit_start ; filesize
+    dd 1                    ; maxprot: r--
+    dd 1                    ; initprot: r--
+    dd 0                    ; nsects
+    dd 0                    ; flags
+
+lc_build_version:
+    dd 0x32                 ; cmd: LC_BUILD_VERSION
+    dd 24                   ; cmdsize
+    dd 1                    ; platform: PLATFORM_MACOS
+    dd 0x000B0000           ; minos: macOS 11.0.0
+    dd 0x000B0000           ; sdk: macOS 11.0.0
+    dd 0                    ; ntools
 
 lc_unixthread:
     dd 0x5                  ; cmd: LC_UNIXTHREAD
@@ -56,11 +115,12 @@ lc_unixthread:
     dd 42                   ; count: 42 (168 / 4 dwords)
     dq 0,0,0,0,0,0,0,0      ; rax, rbx, rcx, rdx, rdi, rsi, rbp, rsp
     dq 0,0,0,0,0,0,0,0      ; r8, r9, r10, r11, r12, r13, r14, r15
-    dq 0x100000000 + _pyfasm_entry_point ; rip (Entry Point)
+    dq _pyfasm_entry_point  ; rip (Entry Point VA)
     dq 0                    ; rflags
     dq 0,0,0                ; cs, fs, gs (21 qwords = 168 bytes)
 
 sizeof_cmds = $ - commands_start
+rb 32                       ; header pad for codesign_allocate (LC_CODE_SIGNATURE)
 
 align 16
 code_start = $
@@ -1120,6 +1180,4 @@ _pyfasm_input:
     pop     rbp
     ret
 """ + get_common_runtime_code() + """
-code_size = $ - code_start
-file_size = $
 """

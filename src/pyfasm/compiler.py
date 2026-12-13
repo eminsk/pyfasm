@@ -333,12 +333,24 @@ class PyFasmCompiler:
                 os.chmod(out_bin, 0o755)
             except Exception:
                 pass
-            if sys.platform == "darwin":
+            if (target or "").lower() in ("macos", "apple") and sys.platform == "darwin":
                 try:
                     import subprocess
-                    subprocess.run(["codesign", "-s", "-", "-f", str(out_bin)], capture_output=True)
-                except Exception:
-                    pass
+                    sign = subprocess.run(
+                        ["codesign", "-s", "-", "-f", str(out_bin)],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if sign.returncode != 0:
+                        sign_log = (sign.stdout + sign.stderr).strip()
+                        return (
+                            False,
+                            str(out_bin),
+                            f"{log}\nAd-hoc code signing failed: {sign_log}",
+                        )
+                except OSError as exc:
+                    return False, str(out_bin), f"{log}\nAd-hoc code signing failed: {exc}"
 
         if export_fasm_dir:
             from pyfasm.fasm_exporter import FasmExporter

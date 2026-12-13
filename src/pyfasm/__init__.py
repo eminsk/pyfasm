@@ -1,7 +1,7 @@
 """
-PyFASM: Free-Threaded (No-GIL) Python to Pure FASM x64 Native Compiler.
+PyFASM: Python-to-FASM x64 compiler for a checked native subset.
 """
-__version__ = "2.5.0"
+__version__ = "2.6.0"
 
 from pyfasm.compiler import PyFasmCompiler
 from pyfasm.bundler import ProjectBundler

@@ -1,57 +1,160 @@
-name: Conda Package Build & Publish
+name: Conda package and native target checks
 
 on:
   push:
-    branches: [ master, main ]
-    tags:
-      - "v*"
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to qualify and publish (leave empty for checks only)"
+        required: false
+        type: string
 
 jobs:
-  conda-build-and-publish:
-    name: Conda Package Build & Publish
+  build-conda:
+    name: Build Conda package
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.sha }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
+      - name: Verify release version
+        if: github.event_name == 'workflow_dispatch' && inputs.tag != ''
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(git rev-parse HEAD)" = "$(git rev-list -n 1 "$RELEASE_TAG")"
+          package_version="$(python -c 'import re; from pathlib import Path; print(re.search(r"^version\s*=\s*\"([^\"]+)\"", Path("pyproject.toml").read_text(), re.M).group(1))')"
+          test "${RELEASE_TAG#v}" = "$package_version"
+
       - name: Install rattler-build
         run: |
           mkdir -p "$HOME/.local/bin"
-          curl -fsSL https://github.com/prefix-dev/rattler-build/releases/latest/download/rattler-build-x86_64-unknown-linux-musl -o "$HOME/.local/bin/rattler-build"
+          curl -fsSL https://github.com/prefix-dev/rattler-build/releases/download/v0.81.0/rattler-build-x86_64-unknown-linux-musl \
+            -o "$HOME/.local/bin/rattler-build"
+          printf '%s  %s\n' \
+            ac26cd297398a763ddaf473ea4adc01c1eb1993a864d2292a00cd1d94e6746dc \
+            "$HOME/.local/bin/rattler-build" | sha256sum --check -
           chmod +x "$HOME/.local/bin/rattler-build"
-          echo "$HOME/.local/bin" >> $GITHUB_PATH
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Build Conda Package
+      - name: Build Conda package
         run: |
-          rattler-build build -c conda-forge --recipe recipe/recipe.yaml --output-dir dist/conda/
+          rattler-build build \
+            -c conda-forge \
+            --recipe recipe/recipe.yaml \
+            --output-dir dist/conda/
 
-      - name: Upload Conda Package Artifact
+      - name: Upload Conda package artifact
         uses: actions/upload-artifact@v4
         with:
           name: conda-package
           path: dist/conda/
+          if-no-files-found: error
+
+  native-targets:
+    name: ${{ matrix.name }}
+    needs: build-conda
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux ELF64 x86_64
+            os: ubuntu-latest
+          - name: Apple macOS Mach-O x86_64
+            os: macos-15-intel
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+
+      - name: Download Conda package
+        uses: actions/download-artifact@v4
+        with:
+          name: conda-package
+          path: dist/conda
+
+      - name: Assert native runner architecture
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "x86_64"
+          if [[ "${RUNNER_OS}" == "macOS" ]]; then
+            test "$(uname -s)" = "Darwin"
+          else
+            test "$(uname -s)" = "Linux"
+          fi
+
+      - name: Create Conda test environment
+        uses: conda-incubator/setup-miniconda@v3
+        with:
+          activate-environment: pyfasm-native
+          auto-activate-base: false
+          channels: conda-forge
+          python-version: "3.12"
+
+      - name: Install package and test dependencies
+        shell: bash -el {0}
+        run: |
+          set -euo pipefail
+          package="$(find dist/conda -type f \( -name '*.conda' -o -name '*.tar.bz2' \) | head -n 1)"
+          test -n "$package"
+          conda install --yes --offline "$package"
+          conda install --yes pytest
+          python -c "import pyfasm, pyfasm64; print(pyfasm.__version__)"
+
+      - name: Execute native differential tests
+        shell: bash -el {0}
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          set -euo pipefail
+          python -m pytest -q \
+            tests/test_project_imports.py \
+            tests/test_bundler.py \
+            tests/test_execution.py \
+            tests/test_codegen.py \
+            --maxfail=1
+
+  publish-conda:
+    name: Publish Conda package
+    needs: [build-conda, native-targets]
+    if: github.event_name == 'workflow_dispatch' && inputs.tag != ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Conda package
+        uses: actions/download-artifact@v4
+        with:
+          name: conda-package
+          path: dist/conda
 
       - name: Install Anaconda Client
-        run: |
-          pip install --upgrade anaconda-client
+        run: python -m pip install --upgrade anaconda-client
 
       - name: Upload to Anaconda.org
-        if: success() && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
         env:
           RAW_ANACONDA_API_TOKEN: ${{ secrets.ANACONDA_API_TOKEN }}
         run: |
+          set -euo pipefail
           export ANACONDA_API_TOKEN="$(printf '%s' "$RAW_ANACONDA_API_TOKEN" | tr -d '\r\n')"
           if [[ -z "$ANACONDA_API_TOKEN" ]]; then
             echo "ANACONDA_API_TOKEN GitHub secret is not configured" >&2
             exit 1
           fi
-          mapfile -t packages < <(find dist/conda -type f -name '*.conda' -print)
+          mapfile -t packages < <(find dist/conda -type f \( -name '*.conda' -o -name '*.tar.bz2' \) -print)
           if [[ "${#packages[@]}" -ne 1 ]]; then
             echo "Expected exactly one Conda package, found ${#packages[@]}" >&2
             exit 1

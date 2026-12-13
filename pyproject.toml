@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pyfasm64"
-version = "2.5.0"
-description = "Universal Native No-GIL (3.13t-3.16t) & PyPy (3.8-3.12) to pure x86_64 FASM compiler & bundler for Windows, Linux, macOS, and DLL"
+version = "2.6.0"
+description = "Python-to-x86-64 FASM compiler and project bundler for a checked native subset"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -14,23 +14,17 @@ authors = [
 ]
 requires-python = ">=3.8"
 dependencies = []
-keywords = ["compiler", "fasm", "assembler", "x86-64", "native", "nogil", "aot", "pyfasm", "pyfasm64"]
+keywords = ["compiler", "fasm", "assembler", "x86-64", "native", "aot", "pyfasm", "pyfasm64"]
 classifiers = [
-    "Development Status :: 5 - Production/Stable",
+    "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Operating System :: Microsoft :: Windows",
     "Operating System :: POSIX :: Linux",
     "Operating System :: MacOS",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.8",
-    "Programming Language :: Python :: 3.9",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
-    "Programming Language :: Python :: 3.13",
-    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Programming Language :: Python :: Implementation :: CPython",
-    "Programming Language :: Python :: Implementation :: PyPy",
     "Topic :: Software Development :: Compilers",
     "Topic :: Software Development :: Code Generators",
     "Topic :: Software Development :: Build Tools",

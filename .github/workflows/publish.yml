@@ -1,72 +1,99 @@
-name: Publish to PyPI
+name: Publish qualified release
 
 on:
   workflow_dispatch:
-  push:
-    tags:
-      - "v*"
+    inputs:
+      tag:
+        description: "Existing v* tag whose exact commit passed required checks"
+        required: true
+        type: string
 
 jobs:
   build-and-publish:
+    name: Build and publish ${{ inputs.tag }}
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: write
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout requested tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+          fetch-depth: 0
+
+      - name: Verify tag format and required workflow results
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          release_sha="$(git rev-parse HEAD)"
+          tag_sha="$(git rev-list -n 1 "$RELEASE_TAG")"
+          test "$release_sha" = "$tag_sha"
+          package_version="$(python3 -c 'import re; from pathlib import Path; print(re.search(r"^version\s*=\s*\"([^\"]+)\"", Path("pyproject.toml").read_text(), re.M).group(1))')"
+          test "${RELEASE_TAG#v}" = "$package_version"
+
+          for workflow in ci.yml conda-publish.yml; do
+            successes="$(
+              gh run list \
+                --workflow "$workflow" \
+                --commit "$release_sha" \
+                --limit 50 \
+                --json status,conclusion \
+                --jq '[.[] | select(.status == "completed" and .conclusion == "success")] | length'
+            )"
+            if [[ "$successes" -lt 1 ]]; then
+              echo "No successful $workflow run found for $release_sha" >&2
+              exit 1
+            fi
+          done
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Install build tooling
+      - name: Build and validate wheel/sdist
         run: |
-          python -m pip install --upgrade pip build
+          python -m pip install --upgrade pip build twine
+          python -m build
+          twine check dist/*
+          python -m venv "$RUNNER_TEMP/verify-wheel"
+          "$RUNNER_TEMP/verify-wheel/bin/python" -m pip install dist/*.whl --no-deps
+          "$RUNNER_TEMP/verify-wheel/bin/python" -c "import pathlib, re, pyfasm, pyfasm64; expected = re.search(r'^version\\s*=\\s*\"([^\"]+)\"', pathlib.Path('pyproject.toml').read_text(), re.M).group(1); assert pyfasm.__version__ == expected == pyfasm64.__version__"
+          "$RUNNER_TEMP/verify-wheel/bin/pyfasm64" --version
 
-      - name: Build sdist and wheel
-        run: python -m build
+      - name: Install and validate sdist in isolation
+        run: |
+          python -m venv "$RUNNER_TEMP/verify-sdist"
+          "$RUNNER_TEMP/verify-sdist/bin/python" -m pip install dist/*.tar.gz --no-deps
+          "$RUNNER_TEMP/verify-sdist/bin/python" -c "import pathlib, re, pyfasm, pyfasm64; expected = re.search(r'^version\\s*=\\s*\"([^\"]+)\"', pathlib.Path('pyproject.toml').read_text(), re.M).group(1); assert pyfasm.__version__ == expected == pyfasm64.__version__"
+          "$RUNNER_TEMP/verify-sdist/bin/python" -m pyfasm64 --version
+
+      - name: Build Debian package
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential debhelper dh-python pybuild-plugin-pyproject python3-all python3-hatchling dpkg-dev
+          chmod +x debian/rules
+          dpkg-buildpackage -us -uc -b -d
+          mkdir -p deb-dist
+          mv ../python3-pyfasm*.deb deb-dist/
 
       - name: Publish to PyPI
-        if: ${{ env.PYPI_TOKEN != '' }}
-        env:
-          PYPI_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           skip-existing: true
           verify-metadata: true
           password: ${{ secrets.PYPI_API_TOKEN }}
 
-      - name: PyPI publishing note
-        if: ${{ env.PYPI_TOKEN == '' }}
-        env:
-          PYPI_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
-        run: |
-          echo "::notice::PYPI_API_TOKEN secret is not yet configured in GitHub repository Settings -> Secrets and variables -> Actions. PyPI upload was skipped."
-
-      - name: Release Assets on GitHub
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Create GitHub release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag }}
           files: |
             dist/*.whl
             dist/*.tar.gz
-
-      - name: Purge GitHub Camo badge cache
-        run: |
-          python3 -c "
-          import urllib.request, re
-          try:
-              req = urllib.request.Request('https://github.com/eminsk/pyfasm', headers={'User-Agent': 'Mozilla/5.0'})
-              html = urllib.request.urlopen(req, timeout=10).read().decode('utf-8')
-              camo_urls = set(re.findall(r'https://camo\.githubusercontent\.com/[a-f0-9]+/[a-f0-9]+', html))
-              for u in camo_urls:
-                  try:
-                      p_req = urllib.request.Request(u, method='PURGE')
-                      urllib.request.urlopen(p_req, timeout=5)
-                  except Exception:
-                      pass
-              print(f'Successfully purged {len(camo_urls)} Camo badge caches.')
-          except Exception as e:
-              print(f'Camo purge notice: {e}')
-          "
+            deb-dist/*.deb

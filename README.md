@@ -1,4 +1,4 @@
-# PyFASM64: Universal Python-to-Pure FASM x86_64 Native Compiler
+# PyFASM64: Python-to-Pure-FASM x86_64 Compiler (Checked Subset)
 
 For original installed GUI/scientific libraries on Windows x64, use
 `pyfasm64 bundle PROJECT --include-runtime --python PATH_TO_PYTHON`.
@@ -14,20 +14,23 @@ Development tasks and acceptance criteria: [compatibility roadmap (Russian)](doc
 [![PyPI - Downloads](https://img.shields.io/pypi/dm/pyfasm64?style=flat&logo=pypi&logoColor=white)](https://pypi.org/project/pyfasm64/)
 [![PyPI - Python Version](https://img.shields.io/pypi/pyversions/pyfasm64?style=flat&logo=python&logoColor=white)](https://pypi.org/project/pyfasm64/)
 [![CI](https://github.com/eminsk/pyfasm/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/eminsk/pyfasm/actions/workflows/ci.yml)
-[![Conda-Forge](https://img.shields.io/conda/vn/conda-forge/pyfasm64.svg?style=flat&logo=condaforge)](https://anaconda.org/conda-forge/pyfasm64)
+[![Conda package](https://img.shields.io/conda/vn/m_n_nik/pyfasm64.svg?style=flat&logo=condaforge)](https://anaconda.org/m_n_nik/pyfasm64)
 [![Debian Package](https://img.shields.io/github/v/release/eminsk/pyfasm?include_prereleases&label=Debian%20.deb&logo=debian)](https://github.com/eminsk/pyfasm/releases)
-[![Python: 3.8 - 3.16](https://img.shields.io/badge/Python-3.8%20--%203.16-blue.svg?style=flat)](https://python.org)
-[![No-GIL: 3.13t - 3.16t](https://img.shields.io/badge/No--GIL-3.13t%20--%203.16t-success.svg?style=flat)](https://peps.python.org/pep-0703/)
-[![Targets: Windows | Linux | macOS | DLL](https://img.shields.io/badge/Targets-Windows%20%7C%20Linux%20%7C%20macOS%20%7C%20DLL-purple.svg?style=flat)]()
+[![Validation scope: CPython 3.12 / 3.15](https://img.shields.io/badge/Validation--scope-CPython%203.12%20%2F%203.15-blue.svg?style=flat)](https://python.org)
+[![Targets: Windows | Linux | macOS x86_64](https://img.shields.io/badge/Targets-Windows%20%7C%20Linux%20%7C%20macOS%20x86__64-purple.svg?style=flat)]()
 [![Backend: Flat Assembler x64](https://img.shields.io/badge/Backend-FASM%20x64%20v1.73.36-red.svg?style=flat)](https://flatassembler.net)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat)](https://github.com/eminsk/pyfasm/blob/main/LICENSE)
 
 ---
 
-**PyFASM64** (package: `pyfasm64`, alias: `pyfasm`) is an industrial-grade native compiler that translates Python code directly into pure **x86_64 Flat Assembler (FASM)** machine code. It produces ultra-compact, self-contained standalone executables and shared libraries with **zero runtime overhead**, **no Python virtual machine**, and **complete elimination of the Global Interpreter Lock (Zero-GIL)**.
+**PyFASM64** (package: `pyfasm64`, alias: `pyfasm`) is a native compiler for a
+documented, checked subset of Python. It emits **x86_64 Flat Assembler (FASM)**
+code and can bundle multi-module projects. Native compilation is distinct from
+the optional Windows CPython runtime-bundle mode; unsupported Python semantics
+are diagnosed rather than silently delegated.
 
 ```
-Python Source Code (3.8 – 3.16t)
+Python Source Code (checked subset)
         │
         ▼ (AST Analysis & Type Propagation)
 Semantic Intermediate Representation
@@ -36,28 +39,28 @@ Semantic Intermediate Representation
 Pure x86_64 FASM Assembly (No libc / No VM)
         │
         ▼ (Bundled FASM Modern SDK Assembler)
-Standalone Native Binary (.exe / .elf / .macho / .dll) [~2.5 KB]
+Standalone Native Binary (.exe / .elf / .macho / .dll)
 ```
 
 ---
 
-## Highlights in v2.0.0 (Next-Generation Milestone)
+## Selected native capabilities
 
 * **Next-Generation Architecture**:
-  * 100% authentic AST-to-x86_64 compilation pipeline; all historical template fallbacks permanently eradicated.
-* **Python 3.14 & 3.15 Native Support**:
+  * AST-to-x86_64 compilation for the supported native subset, with structured diagnostics.
+* **Version-aware compilation**:
   * PEP 695 `type` aliases (`type Vector = list[int]`) and generic functions/classes (`def f[T](x: T):`).
-  * High-performance SIMD/scalar `math.sumprod(p, q)`, chunking with `itertools.batched(seq, n)`, and zero-overhead `os.cpu_count()`.
+   * Native selected paths for `math.sumprod(p, q)`, `itertools.batched(seq, n)`,
+     and `os.cpu_count()`; each signature has its own tests and limits.
   * Compile-time version folding: expressions like `sys.version_info >= (3, 14)` evaluate during compilation, pruning dead branches before emitting machine code.
 * **Dynamic Python Version Detection**:
-  * Automatically inspects the host Python environment (e.g. Python 3.15.2 Free-Threaded) and emits tailored constants for `sys.version`, `sys.version_info`, `sys.platform`, and `sys.byteorder`.
-  * `sys._is_gil_enabled()` natively returns `0`.
+   * Inspects the host Python environment and emits supported version/platform constants.
 * **Beautiful Terminal Documentation**:
   * Built-in `pyfasm docs` terminal renderer with auto-aligned box-drawing tables, framed code blocks, and clean typography.
 * **Expanded CLI Flags**:
   * Added `--gui` / `-w` (Win32 GUI subsystem), `--console` / `-c` (console subsystem), `--python-version` / `--py-ver`, `--optimize` / `-O`, and `--verbose` / `-v`.
 * **Modernized Showcase Examples**:
-  * 11 comprehensive, self-contained examples covering OOP, Tkinter, CustomTkinter, FastAPI REST, and Python 3.14/3.15.
+   * Examples cover selected OOP, GUI, REST and version-aware code paths; each API still has a separate support boundary.
 * **Full Changelog**: See [CHANGELOG.md](https://github.com/eminsk/pyfasm/blob/main/CHANGELOG.md) for full history.
 
 ---
@@ -71,8 +74,8 @@ Starting with **v0.1.14**, PyFASM64 bundles and deeply integrates the **FASM Mod
    - Zero configuration needed: no `INCLUDE` environment variable setup required.
 2. **Modern SDK Include Modules**:
    - `ui_fluent.inc`: High-performance Modern Fluent Dark UI styling, owner-drawn controls, and smooth rounded cards.
-   - `json_fast.inc`: Zero-allocation SIMD-accelerated JSON parser.
-   - `net_https.inc`: Zero-dependency native WinINet/POSIX sockets HTTPS/TLS network client.
+   - `json_fast.inc`: Native JSON parsing helpers.
+   - `net_https.inc`: Native WinINet/POSIX sockets HTTPS/TLS helpers.
    - `data_structures.inc`: Dynamic array vectors, string buffers, and hash tables.
    - `syntax_color.inc`: Lexical tokenization and realtime syntax highlighting engine.
 3. **Unicode & UTF-8 / UTF-16LE Engine**:
@@ -157,52 +160,56 @@ pyfasm64 compile <source> [OPTIONS]
 | Domain | Supported Features & Libraries | Native Implementation |
 | :--- | :--- | :--- |
 | **Desktop GUI** | `tkinter`, `customtkinter`, `PyQt5`, `PyQt6`, `flet` | Native Win32 GDI controls, Dark Fluent styling, dynamic layout, Edit message routing |
-| **2D Games** | `pygame` (`display`, `event`, `draw`, `Rect`, `Clock`, `font`) | Zero-dependency GDI double-buffered graphics backbuffer |
+| **2D Games** | Selected `pygame` APIs (`display`, `event`, `draw`, `Rect`, `Clock`, `font`) | Target-specific graphics adapter |
 | **Web & APIs** | `fastapi`, `uvicorn` (`@app.get`, `@app.post`, JSON payloads) | High-throughput Winsock2 HTTP/1.1 server, RFC-8259 JSON parser |
-| **Python 3.14 / 3.15** | `TypeAlias`, `def f[T]()`, `sumprod`, `batched`, `cpu_count` | Compile-time branch evaluation, SIMD dot products, PEB processor query |
-| **Zero-GIL Concurrency**| `spawn_thread`, `wait_thread`, `atomic_add`, `atomic_sub` | OS kernel threads (`CreateThread` / `sys_clone`), hardware `lock` instructions |
+| **Version-aware features** | Selected `TypeAlias`, generic syntax, `sumprod`, `batched`, `cpu_count` | Compile-time branch evaluation and target-specific adapters |
+| **Experimental native threads** | `spawn_thread`, `wait_thread`, `atomic_add`, `atomic_sub` | Target-specific thread/atomic adapters; concurrency safety is not a blanket No-GIL guarantee |
 | **Object Orientation** | `class`, `super()`, `@property`, `@staticmethod`, `@classmethod` | Polymorphic virtual method tables, class tags, reflected dunders (`__radd__`, etc.) |
 | **Memory & Buffers** | `alloc_memory`, `free_memory`, `buf[i]` | Direct OS page allocation (`VirtualAlloc` / `sys_mmap`), raw pointer indexing |
 
 ---
 
-## Platform Architecture Comparison
+## Platform targets and validation scope
 
 | Architectural Aspect | Windows x86-64 | Linux x86-64 | Apple macOS x86-64 |
 | :--- | :--- | :--- | :--- |
 | **Binary Format** | PE32+ (PE64) Console / GUI / DLL | ELF64 Executable (Type 3) | Mach-O 64 (`MH_MAGIC_64`) |
 | **ABI Calling Convention** | Microsoft x64 ABI (Shadow Space) | System V AMD64 ABI | System V AMD64 ABI |
 | **Kernel Interface** | Win32 API (`kernel32.dll`, `user32.dll`) | Direct Linux Kernel Syscalls | Direct Darwin BSD Syscalls |
-| **External Dependencies** | None (OS system libraries only) | **Zero libc / Zero glibc** | **Zero libSystem / Zero dyld** |
-| **Typical Binary Size** | **~2.5 KB** | **~1.8 KB** | **~2.4 KB** |
+| **Release validation** | Required Windows native suite | Conda native differential smoke | Conda native differential smoke on Intel runner |
+
+The Linux and macOS rows describe target formats, not universal portability.
+The release workflow executes the generated ELF64 and x86_64 Mach-O binaries on
+their matching x86_64 runners. Apple ARM64 and universal binaries are not
+claimed.
 
 ---
 
-## Performance Benchmarks
+## Performance
 
-Tested on AMD Ryzen / Intel Core x86_64:
-
-| Benchmark | CPython 3.12 | PyPy 3.10 (JIT) | PyFASM64 Native x64 | Speedup vs CPython |
-| :--- | :--- | :--- | :--- | :--- |
-| **Fibonacci ($N=40$)** | 12,450 ms | 620 ms | **< 1 ms** | **> 12,000x** |
-| **Sieve of Eratosthenes (100k)** | 185 ms | 18 ms | **< 1 ms** | **> 180x** |
-| **8-Thread Parallel Counter** | 4,210 ms (GIL contention) | 1,840 ms | **47 ms (Zero-GIL)** | **> 89x** |
-| **Standalone Binary Size** | ~35 MB (PyInstaller) | N/A | **2.5 KB** | **> 14,000x smaller** |
+No comparative performance claim is part of the release contract yet. Measure
+the exact source, host interpreter, target OS and compiler options before
+publishing a benchmark.
 
 ---
 
 ## Verification & Testing
 
-Every commit and release is validated across all supported runtimes:
+The required release checks are intentionally narrower than the install range:
 
 ```bash
 uv run pytest
 ```
 
-* **Compatibility Matrix**: CPython 3.8, 3.9, 3.10, 3.11, 3.12, 3.13, 3.14, 3.15, 3.16.
-* **No-GIL Matrix**: Free-Threaded Python 3.13t, 3.14t, 3.15t, 3.16t.
-* **PyPy Matrix**: PyPy 3.8 through 3.12.
-* **Test Suite Status**: 100% tests passing (154/154).
+* **Required host suite**: Windows x64 CPython 3.15.
+* **Native target smoke**: Conda-installed package on Linux x86_64 and Intel
+  macOS x86_64, executing generated ELF64/Mach-O binaries and comparing them
+  with CPython.
+* **Experimental hosts**: CPython 3.8/3.12, free-threaded builds and PyPy are
+  available only through the manually dispatched experimental workflow until
+  their failures and platform differences are resolved.
+* A green assembly check without executing the target binary is not a release
+  qualification.
 
 ---
 

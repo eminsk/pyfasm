@@ -1,4 +1,4 @@
-"""Comprehensive cross-target and native execution tests for PyFASM64 universal libraries."""
+"""Cross-target and native execution tests for selected PyFASM64 libraries."""
 from __future__ import annotations
 
 import re

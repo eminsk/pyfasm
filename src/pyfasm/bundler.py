@@ -23,6 +23,42 @@ class ProjectBundler:
     def __init__(self, fasm_runner: Optional[FasmRunner] = None):
         self.fasm_runner = fasm_runner or FasmRunner()
 
+    @staticmethod
+    def _native_windows_bootstrap(entry: str) -> str:
+        """Decode launcher arguments outside cmd.exe and run the project entry."""
+        return '''import ctypes
+import os
+from pathlib import Path
+import runpy
+import sys
+
+root = Path(__file__).resolve().parent
+entry = root / ENTRY
+command_line = os.environ.pop("_PYFASM_COMMAND_LINE", "")
+arguments = []
+if command_line:
+    shell = ctypes.WinDLL("shell32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    shell.CommandLineToArgvW.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.POINTER(ctypes.c_int),
+    ]
+    shell.CommandLineToArgvW.restype = ctypes.POINTER(ctypes.c_wchar_p)
+    kernel.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel.LocalFree.restype = ctypes.c_void_p
+    count = ctypes.c_int()
+    argv = shell.CommandLineToArgvW(command_line, ctypes.byref(count))
+    if not argv:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        arguments = [argv[i] for i in range(1, count.value)]
+    finally:
+        kernel.LocalFree(ctypes.cast(argv, ctypes.c_void_p))
+sys.argv = [str(entry)] + arguments
+sys.path[:0] = [str(entry.parent), str(root), str(root / "src")]
+runpy.run_path(str(entry), run_name="__main__")
+'''.replace("ENTRY", repr(entry.replace("\\", "/")), 1)
+
     def generate_launcher_asm(
         self,
         entry_script: str,
@@ -32,16 +68,24 @@ class ProjectBundler:
         onefile: bool = True,
         build_stamp: Optional[str] = None,
         icon_path: Optional[str] = None,
+        project_dir: Optional[str] = None,
     ) -> str:
         """
         Generates FASM x64 assembly for a monolithic single-file or directory launcher.
         Supported targets: 'win64', 'linux', 'macos' / 'apple'.
         """
         target_norm = target.lower()
-        proj_dir_path = Path(entry_script).parent
+        proj_dir_path = (
+            Path(project_dir).resolve()
+            if project_dir
+            else Path(entry_script).resolve().parent
+        )
         script_posix = str(entry_script).replace("\\", "/")
         proj_dir_posix = str(proj_dir_path).replace("\\", "/")
-        entry_rel = Path(entry_script).name
+        try:
+            entry_rel = str(Path(entry_script).resolve().relative_to(proj_dir_path)).replace("\\", "/")
+        except ValueError:
+            entry_rel = Path(entry_script).name
         app_name_safe = "".join(c if c.isascii() and c.isalnum() else "_" for c in app_title)
         if build_stamp:
             app_name_safe += "_" + "".join(c if c.isalnum() else "_" for c in build_stamp)
@@ -76,6 +120,7 @@ class ProjectBundler:
         if target_norm == "linux":
             if onefile:
                 sh_cmd = (
+                    f'export PYTHONUNBUFFERED=1; '
                     f'APP_DIR="$HOME/.cache/pyfasm/{app_name_safe}"; '
                     f'if [ ! -f "$APP_DIR/.stamp" ]; then '
                     f'mkdir -p "$APP_DIR" && '
@@ -83,14 +128,14 @@ class ProjectBundler:
                     f'python3 -m zipfile -e /proc/self/exe "$APP_DIR" 2>/dev/null || '
                     f'tar -xf /proc/self/exe -C "$APP_DIR" 2>/dev/null) && '
                     f'chmod +x "$APP_DIR/run.sh" 2>/dev/null && touch "$APP_DIR/.stamp"; fi; '
-                    f'exec "$APP_DIR/run.sh"'
+                    f'exec "$APP_DIR/run.sh" "$@"'
                 )
             else:
                 sh_cmd = (
                     f'cd "{proj_dir_posix}"; '
-                    f'if [ -f "{proj_venv_posix_str}" ]; then exec "{proj_venv_posix_str}" {gil_arg}"{script_posix}"; '
-                    f'elif command -v uv >/dev/null 2>&1; then exec uv run python {gil_arg}"{script_posix}"; '
-                    f'else exec python3 {gil_arg}"{script_posix}"; fi'
+                    f'if [ -f "{proj_venv_posix_str}" ]; then exec "{proj_venv_posix_str}" {gil_arg}"{script_posix}" "$@"; '
+                    f'elif command -v uv >/dev/null 2>&1; then exec uv run python {gil_arg}"{script_posix}" "$@"; '
+                    f'else exec python3 {gil_arg}"{script_posix}" "$@"; fi'
                 )
 
             return f"""; ============================================================
@@ -105,23 +150,46 @@ segment readable writeable
     sh_arg1         db '-c', 0
     sh_cmd          db {_fasm_db_str(sh_cmd)}, 0
     align 8
-    argv            dq sh_arg0, sh_arg1, sh_cmd, 0
-    env_unbuf       db 'PYTHONUNBUFFERED=1', 0
+    ; argv[3...] is populated from the original process argv at startup.
+    argv            dq sh_arg0, sh_arg1, sh_cmd, sh_arg0
+                    rb 8192
     align 8
-    envp            dq env_unbuf, 0
 
 segment readable executable
 start:
+    ; Preserve all original arguments and the inherited environment.
+    mov     r12, [rsp]                  ; argc
+    cmp     r12, 1024                   ; argv buffer holds at most 1023 user args
+    ja      .argv_overflow
+    lea     r13, [rsp + 8]              ; original argv
+    lea     r14, [r13 + r12 * 8 + 8]    ; original envp
+    lea     rdi, [argv + 32]            ; shell $0 slot
+    cmp     r12, 1
+    jbe     .argv_ready
+    lea     rsi, [r13 + 16]              ; skip original argv[0]
+    mov     r15, r12
+    dec     r15
+.copy_argv:
+    mov     rax, [rsi]
+    mov     [rdi], rax
+    add     rsi, 8
+    add     rdi, 8
+    dec     r15
+    jnz     .copy_argv
+.argv_ready:
+    mov     qword [rdi], 0
+
     ; sys_execve (rax=59, rdi=sh_path, rsi=argv, rdx=envp)
     mov     rax, 59
     lea     rdi, [sh_path]
     lea     rsi, [argv]
-    lea     rdx, [envp]
+    mov     rdx, r14
     syscall
 
     ; Fallback: exit(1)
+.argv_overflow:
     mov     rax, 60
-    mov     rdi, 1
+    mov     rdi, 7
     syscall
 """
 
@@ -131,20 +199,21 @@ start:
         if target_norm in ("macos", "apple"):
             if onefile:
                 sh_cmd = (
+                    f'export PYTHONUNBUFFERED=1; '
                     f'APP_DIR="$HOME/Library/Caches/pyfasm/{app_name_safe}"; '
                     f'if [ ! -f "$APP_DIR/.stamp" ]; then '
                     f'mkdir -p "$APP_DIR" && '
-                    f'(unzip -oq "$0" -d "$APP_DIR" 2>/dev/null || '
-                    f'tar -xf "$0" -C "$APP_DIR" 2>/dev/null) && '
+                    f'((unzip -oq "$0" -d "$APP_DIR" 2>/dev/null; [ -f "$APP_DIR/run.sh" ]) || '
+                    f'(tar -xf "$0" -C "$APP_DIR" 2>/dev/null; [ -f "$APP_DIR/run.sh" ])) && '
                     f'chmod +x "$APP_DIR/run.sh" 2>/dev/null && touch "$APP_DIR/.stamp"; fi; '
-                    f'exec "$APP_DIR/run.sh"'
+                    f'exec "$APP_DIR/run.sh" "$@"'
                 )
             else:
                 sh_cmd = (
                     f'cd "{proj_dir_posix}"; '
-                    f'if [ -f "{proj_venv_posix_str}" ]; then exec "{proj_venv_posix_str}" {gil_arg}"{script_posix}"; '
-                    f'elif command -v uv >/dev/null 2>&1; then exec uv run python {gil_arg}"{script_posix}"; '
-                    f'else exec python3 {gil_arg}"{script_posix}"; fi'
+                    f'if [ -f "{proj_venv_posix_str}" ]; then exec "{proj_venv_posix_str}" {gil_arg}"{script_posix}" "$@"; '
+                    f'elif command -v uv >/dev/null 2>&1; then exec uv run python {gil_arg}"{script_posix}" "$@"; '
+                    f'else exec python3 {gil_arg}"{script_posix}" "$@"; fi'
                 )
 
             return f"""; ============================================================
@@ -152,86 +221,205 @@ start:
 ; ============================================================
 format binary as 'macho'
 use64
+org 0x400000
 
 mach_header:
     dd 0xFEEDFACF           ; magic: MH_MAGIC_64
     dd 0x01000007           ; cputype: CPU_TYPE_X86_64
-    dd 0x80000003           ; cpusubtype
+    dd 0x00000003           ; cpusubtype: CPU_SUBTYPE_X86_64_ALL
     dd 0x00000002           ; filetype: MH_EXECUTE
-    dd 2                    ; ncmds
+    dd 6                    ; ncmds: __PAGEZERO + __TEXT + __DATA + __LINKEDIT + LC_BUILD_VERSION + LC_UNIXTHREAD
     dd sizeof_cmds          ; sizeofcmds
-    dd 0x00200001           ; flags: MH_NOUNDEFS | MH_PIE
+    dd 0x00000001           ; flags: MH_NOUNDEFS (static x86_64 image)
     dd 0                    ; reserved
 
 commands_start:
+lc_segment_pagezero:
+    dd 0x19                 ; cmd: LC_SEGMENT_64
+    dd 72                   ; cmdsize
+    db '__PAGEZERO', 0,0,0,0,0,0 ; segname (16 bytes)
+    dq 0                    ; vmaddr
+    dq mach_header          ; vmsize (4MB guard page)
+    dq 0                    ; fileoff
+    dq 0                    ; filesize
+    dd 0                    ; maxprot: ---
+    dd 0                    ; initprot: ---
+    dd 0                    ; nsects
+    dd 0                    ; flags
+
 lc_segment_text:
     dd 0x19                 ; cmd: LC_SEGMENT_64
     dd 72 + 80              ; cmdsize
     db '__TEXT', 0,0,0,0,0,0,0,0,0,0
-    dq 0x100000000
-    dq ((file_size + 4095) / 4096) * 4096
-    dq 0
-    dq file_size
-    dd 7
-    dd 7
-    dd 1
-    dd 0
+    dq mach_header          ; vmaddr (0x400000)
+    dq data_start - mach_header ; vmsize (16KB page-aligned)
+    dq 0                    ; fileoff
+    dq data_start - mach_header ; filesize
+    dd 5                    ; maxprot: r-x
+    dd 5                    ; initprot: r-x
+    dd 1                    ; nsects: 1
+    dd 0                    ; flags
 
 sect_text:
     db '__text', 0,0,0,0,0,0,0,0,0,0
     db '__TEXT', 0,0,0,0,0,0,0,0,0,0
-    dq 0x100000000 + code_start
-    dq code_size
-    dd code_start
-    dd 4
-    dd 0
-    dd 0
-    dd 0x80000400
-    dd 0
-    dd 0
-    dd 0
+    dq code_start           ; addr
+    dq code_end - code_start ; size
+    dd code_start - mach_header ; offset
+    dd 4                    ; align (2^4 = 16)
+    dd 0                    ; reloff
+    dd 0                    ; nreloc
+    dd 0x80000400           ; flags: S_REGULAR | S_ATTR_SOME_INSTRUCTIONS | S_ATTR_PURE_INSTRUCTIONS
+    dd 0, 0, 0              ; reserved1, reserved2, reserved3
+
+lc_segment_data:
+    dd 0x19                 ; cmd: LC_SEGMENT_64
+    dd 72 + 80              ; cmdsize
+    db '__DATA', 0,0,0,0,0,0,0,0,0,0
+    dq data_start           ; vmaddr
+    dq linkedit_start - data_start ; vmsize (16KB page-aligned)
+    dq data_start - mach_header ; fileoff
+    dq linkedit_start - data_start ; filesize
+    dd 3                    ; maxprot: rw-
+    dd 3                    ; initprot: rw-
+    dd 1                    ; nsects: 1
+    dd 0                    ; flags
+
+sect_data:
+    db '__data', 0,0,0,0,0,0,0,0,0,0
+    db '__DATA', 0,0,0,0,0,0,0,0,0,0
+    dq data_start           ; addr
+    dq data_end - data_start ; size
+    dd data_start - mach_header ; offset
+    dd 4                    ; align (2^4 = 16)
+    dd 0                    ; reloff
+    dd 0                    ; nreloc
+    dd 0                    ; flags: S_REGULAR
+    dd 0, 0, 0              ; reserved1, reserved2, reserved3
+
+lc_segment_linkedit:
+    dd 0x19                 ; cmd: LC_SEGMENT_64
+    dd 72                   ; cmdsize
+    db '__LINKEDIT', 0,0,0,0,0,0
+    dq linkedit_start       ; vmaddr
+    dq 0x4000               ; vmsize (16KB page-aligned)
+    dq linkedit_start - mach_header ; fileoff
+    dq file_end - linkedit_start ; filesize
+    dd 1                    ; maxprot: r--
+    dd 1                    ; initprot: r--
+    dd 0                    ; nsects
+    dd 0                    ; flags
+
+lc_build_version:
+    dd 0x32                 ; cmd: LC_BUILD_VERSION
+    dd 24                   ; cmdsize
+    dd 1                    ; platform: PLATFORM_MACOS
+    dd 0x000B0000           ; minos: macOS 11.0.0
+    dd 0x000B0000           ; sdk: macOS 11.0.0
+    dd 0                    ; ntools
 
 lc_unixthread:
     dd 0x5                  ; cmd: LC_UNIXTHREAD
-    dd 16 + 168             ; cmdsize
+    dd 16 + 168             ; cmdsize: 184
     dd 4                    ; flavor: x86_THREAD_STATE64
-    dd 42                   ; count
-    dq 0,0,0,0,0,0,0,0
-    dq 0,0,0,0,0,0,0,0
-    dq 0x100000000 + start
-    dq 0
-    dq 0,0,0
+    dd 42                   ; count: 42 (168 / 4 dwords)
+    dq 0,0,0,0,0,0,0,0      ; rax, rbx, rcx, rdx, rdi, rsi, rbp, rsp
+    dq 0,0,0,0,0,0,0,0      ; r8, r9, r10, r11, r12, r13, r14, r15
+    dq start                ; rip (Entry Point VA)
+    dq 0                    ; rflags
+    dq 0,0,0                ; cs, fs, gs (21 qwords = 168 bytes)
 
 sizeof_cmds = $ - commands_start
+rb 32                       ; header pad for codesign_allocate (LC_CODE_SIGNATURE)
 
 align 16
-code_start = $ - mach_header
-
-sh_path         db '/bin/sh', 0
-sh_arg0         db 'sh', 0
-sh_arg1         db '-c', 0
-sh_cmd          db {_fasm_db_str(sh_cmd)}, 0
-align 8
-argv            dq sh_arg0, sh_arg1, sh_cmd, 0
-env_unbuf       db 'PYTHONUNBUFFERED=1', 0
-align 8
-envp            dq env_unbuf, 0
+code_start = $
 
 start:
+    ; Preserve all original arguments and the inherited environment.
+    mov     r12, [rsp]                  ; argc
+    cmp     r12, 1024
+    ja      .argv_overflow
+    lea     r13, [rsp + 8]              ; original argv
+    lea     r14, [r13 + r12 * 8 + 8]    ; original envp
+    cld
+    mov     rdx, [r13]                  ; fallback $0 = argv[0]
+
+    ; Walk envp to Darwin's apple[] vector to extract executable_path=<path> for $0.
+    mov     rsi, r14
+.find_env_end:
+    mov     rax, [rsi]
+    add     rsi, 8
+    test    rax, rax
+    jnz     .find_env_end
+.find_exec_path:
+    mov     rax, [rsi]
+    test    rax, rax
+    jz      .have_self_path
+    mov     r8, rsi
+    mov     rsi, rax
+    lea     rdi, [exec_path_pfx]
+    mov     rcx, 16
+    repe cmpsb
+    jne     .next_apple
+    lea     rdx, [rax + 16]
+    jmp     .have_self_path
+.next_apple:
+    lea     rsi, [r8 + 8]
+    jmp     .find_exec_path
+.have_self_path:
+    lea     rdi, [argv + 24]
+    mov     [rdi], rdx                  ; $0 for /bin/sh -c
+    add     rdi, 8                      ; &argv[4] ($1 for /bin/sh -c)
+    cmp     r12, 1
+    jbe     .argv_ready
+    lea     rsi, [r13 + 16]
+    mov     r15, r12
+    dec     r15
+.copy_argv:
+    mov     rax, [rsi]
+    mov     [rdi], rax
+    add     rsi, 8
+    add     rdi, 8
+    dec     r15
+    jnz     .copy_argv
+.argv_ready:
+    mov     qword [rdi], 0
+
     ; Darwin sys_execve (rax=0x200003B)
     mov     rax, 0x200003B
     lea     rdi, [sh_path]
     lea     rsi, [argv]
-    lea     rdx, [envp]
+    mov     rdx, r14
     syscall
 
-    ; Fallback sys_exit(1)
+    ; Fallback sys_exit(7)
+.argv_overflow:
     mov     rax, 0x2000001
-    mov     rdi, 1
+    mov     rdi, 7
     syscall
 
-code_size = $ - code_start
-file_size = $ - mach_header
+code_end:
+code_size = code_end - code_start
+
+align 16384
+data_start:
+sh_path         db '/bin/sh', 0
+sh_arg0         db 'sh', 0
+sh_arg1         db '-c', 0
+sh_cmd          db {_fasm_db_str(sh_cmd)}, 0
+exec_path_pfx   db 'executable_path=', 0
+align 8
+; argv[3] ($0) and argv[4...] ($1...) are populated at runtime in __DATA.
+argv            dq sh_arg0, sh_arg1, sh_cmd, 0
+                rb 8192
+data_end:
+
+align 16384
+linkedit_start:
+    dq 0, 0
+file_end:
+file_size = file_end - mach_header
 """
 
         # ---------------------------------------------------------------------
@@ -260,11 +448,15 @@ section '.data' data readable writeable
     env_unbuf_name  db 'PYTHONUNBUFFERED', 0
     env_unbuf_val   db '1', 0
 
-    cmd_prefix      du 'cmd.exe /d /c if exist "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}\\{stamp_file}" (call "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}\\run.bat") else (if not exist "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}" mkdir "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}" & tar -xf "', 0
-    cmd_mid         du '" -C "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}" && echo 1 > "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}\\{stamp_file}" && call "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}\\run.bat")', 0
+    ; Keep the extraction branch separate from the final call.  User
+    ; arguments are transported through _PYFASM_COMMAND_LINE and decoded by
+    ; the payload bootstrap; they must never become cmd.exe source text.
+    cmd_prefix      du 'cmd.exe /d /c if not exist "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}\\{stamp_file}" (if not exist "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}" mkdir "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}" & tar -xf "', 0
+    cmd_mid         du '" -C "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}" && echo 1 > "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}\\{stamp_file}") & call "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}\\run.bat"', 0
     command_env     du '_PYFASM_COMMAND_LINE', 0
 
     sz_self_exe     rw 32768
+    sz_short_exe    rw 32768
     sz_full_cmd     rw 32768
 
     startup_info    STARTUPINFO
@@ -299,7 +491,25 @@ start:
     cmp     eax, 28000
     jae     .exit_err
 
-    ; Build full command line: cmd_prefix + sz_self_exe + cmd_mid
+    ; tar.exe may use the active ANSI code page for its archive path.  Use
+    ; the short DOS path for the launcher itself so Unicode checkout/output
+    ; directories cannot become '?' characters in the extraction command.
+    lea     rcx, [sz_self_exe]
+    lea     rdx, [sz_short_exe]
+    mov     r8d, 32768
+    call    [GetShortPathNameW]
+    test    eax, eax
+    jz      .use_long_exe_path
+    cmp     eax, 32768
+    jae     .use_long_exe_path
+    lea     r15, [sz_short_exe]
+    jmp     .build_command
+
+.use_long_exe_path:
+    lea     r15, [sz_self_exe]
+
+    ; Build full command line: cmd_prefix + selected self path + cmd_mid
+.build_command:
     cld
     lea     rdi, [sz_full_cmd]
     lea     rsi, [cmd_prefix]
@@ -311,7 +521,8 @@ start:
     jmp     .copy_prefix
 .done_prefix:
 
-    lea     rsi, [sz_self_exe]
+    ; rsi is set again because the prefix copy loop consumes it.
+    mov     rsi, r15
 .copy_exe:
     lodsw
     test    ax, ax
@@ -323,9 +534,14 @@ start:
     lea     rsi, [cmd_mid]
 .copy_mid:
     lodsw
-    stosw
     test    ax, ax
-    jnz     .copy_mid
+    jz      .finish_command
+    stosw
+    jmp     .copy_mid
+
+.finish_command:
+    xor     eax, eax
+    stosw
 
     ; Initialize startup_info
     lea     rcx, [startup_info]
@@ -376,6 +592,7 @@ section '.idata' import data readable writeable
     import kernel32, \\
            SetEnvironmentVariableA, 'SetEnvironmentVariableA', \\
            GetModuleFileNameW, 'GetModuleFileNameW', \\
+           GetShortPathNameW, 'GetShortPathNameW', \\
            GetStartupInfoW, 'GetStartupInfoW', \\
            CreateProcessW, 'CreateProcessW', \\
            GetCommandLineW, 'GetCommandLineW', \\
@@ -393,12 +610,18 @@ section '.idata' import data readable writeable
             return win_asm
         else:
             # Directory wrapper mode
-            script_win = str(Path(entry_script).resolve())
             proj_dir = str(proj_dir_path.resolve())
-            cmd_run = f'if exist "{proj_venv_win_str}" ("{proj_venv_win_str}" {gil_arg}"{script_win}") else if exist "%USERPROFILE%\\.local\\bin\\uv.exe" ("%USERPROFILE%\\.local\\bin\\uv.exe" run python {gil_arg}"{script_win}") else (python {gil_arg}"{script_win}")' if proj_venv_win_str else f'python {gil_arg}"{script_win}"'
-            if not proj_venv_win_str and os.name == "nt":
-                cmd_run = f'"{sys.executable}" {gil_arg}"{script_win}"'
-            cmd_full_win = f'cmd.exe /d /s /c "{cmd_run}"'
+            entry_rel_win = entry_rel.replace("/", "\\")
+            # Directory mode can launch the interpreter directly.  Keeping
+            # cmd.exe out of this path is important: the original command-line
+            # tail may contain &, |, >, %, or other characters that must stay
+            # argument data rather than becoming shell syntax.
+            interpreter_win = (
+                f'"{proj_venv_win_str}"'
+                if proj_venv_win_str
+                else '"python.exe"'
+            )
+            python_command = f'{interpreter_win} {gil_arg}"{entry_rel_win}" '
 
             win_asm = f"""; ============================================================
 ; PyFASM Native Project Bootstrapper & Launcher (Windows PE64)
@@ -409,11 +632,12 @@ entry start
 include 'win64a.inc'
 
 section '.data' data readable writeable
-    env_unbuf_name  db 'PYTHONUNBUFFERED', 0
-    env_unbuf_val   db '1', 0
+    env_unbuf_name  du 'PYTHONUNBUFFERED', 0
+    env_unbuf_val   du '1', 0
 
-    work_dir        db {_fasm_db_str(proj_dir)}, 0
-    python_cmd      db {_fasm_db_str(cmd_full_win)}, 0
+    work_dir        du {_fasm_db_str(proj_dir)}, 0
+    python_cmd      du {_fasm_db_str(python_command)}, 0
+    python_cmd_buf  rw 65536
 
     startup_info    STARTUPINFO
     process_info    PROCESS_INFORMATION
@@ -429,13 +653,67 @@ start:
 
     lea     rcx, [env_unbuf_name]
     lea     rdx, [env_unbuf_val]
-    call    [SetEnvironmentVariableA]
+    call    [SetEnvironmentVariableW]
+
+    call    [GetCommandLineW]
+    mov     r12, rax                    ; retain the original command line
+    cld
+    lea     rdi, [python_cmd_buf]
+    lea     rsi, [python_cmd]
+.copy_python_cmd:
+    lodsw
+    test    ax, ax
+    jz      .append_python_args
+    stosw
+    jmp     .copy_python_cmd
+.append_python_args:
+    mov     rsi, r12
+    cmp     word [rsi], 22h
+    jne     .skip_unquoted_exe
+    add     rsi, 2
+.scan_quoted_exe:
+    mov     ax, [rsi]
+    test    ax, ax
+    jz      .finish_python_cmd
+    add     rsi, 2
+    cmp     ax, 22h
+    jne     .scan_quoted_exe
+    jmp     .skip_command_spaces
+.skip_unquoted_exe:
+    mov     ax, [rsi]
+    test    ax, ax
+    jz      .finish_python_cmd
+    cmp     ax, 20h
+    je      .skip_command_spaces
+    cmp     ax, 9
+    je      .skip_command_spaces
+    add     rsi, 2
+    jmp     .skip_unquoted_exe
+.skip_command_spaces:
+    mov     ax, [rsi]
+    cmp     ax, 20h
+    je      .consume_command_space
+    cmp     ax, 9
+    je      .consume_command_space
+    jmp     .copy_python_args
+.consume_command_space:
+    add     rsi, 2
+    jmp     .skip_command_spaces
+.copy_python_args:
+    lodsw
+    test    ax, ax
+    jz      .finish_python_cmd
+    stosw
+    jmp     .copy_python_args
+.finish_python_cmd:
+    xor     eax, eax
+    stosw
 
     lea     rcx, [startup_info]
-    call    [GetStartupInfoA]
+    call    [GetStartupInfoW]
 {gui_si_patch}
     xor     ecx, ecx
-    lea     rdx, [python_cmd]
+    lea     rdx, [python_cmd_buf]
     xor     r8d, r8d
     xor     r9d, r9d
     mov     qword [rsp + 32], 1
@@ -448,7 +726,7 @@ start:
     lea     rax, [process_info]
     mov     [rsp + 72], rax
 
-    call    [CreateProcessA]
+    call    [CreateProcessW]
     test    rax, rax
     jz      .exit_err
 
@@ -476,9 +754,10 @@ section '.idata' import data readable writeable
     library kernel32, 'KERNEL32.DLL'
 
     import kernel32, \\
-           SetEnvironmentVariableA, 'SetEnvironmentVariableA', \\
-           GetStartupInfoA, 'GetStartupInfoA', \\
-           CreateProcessA, 'CreateProcessA', \\
+           SetEnvironmentVariableW, 'SetEnvironmentVariableW', \\
+           GetCommandLineW, 'GetCommandLineW', \\
+           GetStartupInfoW, 'GetStartupInfoW', \\
+           CreateProcessW, 'CreateProcessW', \\
            WaitForSingleObject, 'WaitForSingleObject', \\
            CloseHandle, 'CloseHandle', \\
            GetExitCodeProcess, 'GetExitCodeProcess', \\
@@ -598,6 +877,7 @@ section '.idata' import data readable writeable
             onefile=onefile,
             build_stamp=build_stamp,
             icon_path=icon_path,
+            project_dir=str(proj_path),
         )
 
         asm_file = out_bin.with_suffix(".asm")
@@ -610,6 +890,27 @@ section '.idata' import data readable writeable
 
         if not success or not out_bin.exists():
             return False, "", log
+
+        # Sign the Mach-O before appending a one-file payload.  The payload is
+        # intentionally outside the executable's code limit and remains
+        # discoverable by unzip/tar from the end of the file.
+        if target_norm in ("macos", "apple") and sys.platform == "darwin":
+            try:
+                os.chmod(out_bin, 0o755)
+            except Exception:
+                pass
+            try:
+                sign = subprocess.run(
+                    ["codesign", "-s", "-", "-f", str(out_bin)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if sign.returncode != 0:
+                    sign_log = (sign.stdout + sign.stderr).strip()
+                    return False, str(out_bin), f"{log}\nAd-hoc code signing failed: {sign_log}"
+            except OSError as exc:
+                return False, str(out_bin), f"{log}\nAd-hoc code signing failed: {exc}"
 
         # If onefile: package project files, tools (ffmpeg, mpv), and configs into appended payload
         if onefile:
@@ -681,15 +982,15 @@ section '.idata' import data readable writeable
                 if is_gui:
                     py_launcher_bat = (
                         f'if exist "%~dp0.venv\\Scripts\\pythonw.exe" (\r\n'
-                        f'    "%~dp0.venv\\Scripts\\pythonw.exe" "{entry_rel_win}" %*\r\n'
+                        f'    "%~dp0.venv\\Scripts\\pythonw.exe" "%~dp0_pyfasm_bootstrap.py"\r\n'
                         f') else if exist "%~dp0.venv\\Scripts\\python.exe" (\r\n'
-                        f'    "%~dp0.venv\\Scripts\\python.exe" "{entry_rel_win}" %*\r\n'
+                        f'    "%~dp0.venv\\Scripts\\python.exe" "%~dp0_pyfasm_bootstrap.py"\r\n'
                         f') '
                     )
                 else:
                     py_launcher_bat = (
                         f'if exist "%~dp0.venv\\Scripts\\python.exe" (\r\n'
-                        f'    "%~dp0.venv\\Scripts\\python.exe" "{entry_rel_win}" %*\r\n'
+                        f'    "%~dp0.venv\\Scripts\\python.exe" "%~dp0_pyfasm_bootstrap.py"\r\n'
                         f') '
                     )
 
@@ -703,16 +1004,21 @@ section '.idata' import data readable writeable
                     'set "PYTHONPATH=%~dp0;%PYTHONPATH%"\r\n'
                     f'{py_launcher_bat}'
                     f'else if exist "%USERPROFILE%\\.local\\bin\\uv.exe" (\r\n'
-                    f'    "%USERPROFILE%\\.local\\bin\\uv.exe" run python "{entry_rel_win}" %*\r\n'
+                    f'    "%USERPROFILE%\\.local\\bin\\uv.exe" run python "%~dp0_pyfasm_bootstrap.py"\r\n'
                     f') else if exist "%LOCALAPPDATA%\\uv\\bin\\uv.exe" (\r\n'
-                    f'    "%LOCALAPPDATA%\\uv\\bin\\uv.exe" run python "{entry_rel_win}" %*\r\n'
+                    f'    "%LOCALAPPDATA%\\uv\\bin\\uv.exe" run python "%~dp0_pyfasm_bootstrap.py"\r\n'
                     f') else (\r\n'
-                    f'    python "{entry_rel_win}" %*\r\n'
+                    f'    python "%~dp0_pyfasm_bootstrap.py"\r\n'
                     f')\r\n'
                 )
                 if runtime is not None:
                     bat_script = runtime.runner(entry_rel_win, is_gui)
                     zf.writestr("_pyfasm_bootstrap.py", runtime.bootstrap(entry_rel_posix))
+                else:
+                    zf.writestr(
+                        "_pyfasm_bootstrap.py",
+                        self._native_windows_bootstrap(entry_rel_posix),
+                    )
                 zf.writestr("run.bat", bat_script)
                 added_arcnames.add("run.bat")
 
@@ -795,12 +1101,6 @@ section '.idata' import data readable writeable
             os.chmod(out_bin, 0o755)
         except Exception:
             pass
-
-        if sys.platform == "darwin":
-            try:
-                subprocess.run(["codesign", "-s", "-", "-f", str(out_bin)], capture_output=True)
-            except Exception:
-                pass
 
         return True, str(out_bin), log
 

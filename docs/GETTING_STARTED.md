@@ -1,6 +1,9 @@
 # Getting Started with PyFASM64
 
-PyFASM64 compiles Python code directly into x86-64 machine code using Flat Assembler (**FASM**) with zero runtime dependency on CPython for native `compile` targets, or packages full Python environments via a native FASM bootstrapper in `bundle` mode.
+PyFASM64 compiles a checked subset of Python into x86-64 machine code using
+Flat Assembler (**FASM**). Native `compile` targets do not embed CPython;
+`bundle` mode can instead package a full Windows CPython environment behind a
+native FASM bootstrapper.
 
 ---
 
@@ -22,7 +25,10 @@ pip install pyfasm64
 pyfasm64 --version
 ```
 
-Supported Python versions: **Python 3.8 – 3.16** (CPython, Free-Threaded/No-GIL `3.13t`–`3.16t`, and PyPy `3.8`–`3.12`).
+The package can be installed on Python **3.8+**. The release workflow targets
+CPython 3.15 for the required Windows suite and CPython 3.12 for the Conda
+Linux/Intel-macOS native smoke. Other interpreters and free-threaded builds
+remain experimental until separately qualified.
 
 ---
 
@@ -137,16 +143,18 @@ PyFASM64 emits a valid `.reloc` fixup section on DLLs so multiple compiled DLLs 
 
 ## 6. Cross-Compilation & Custom Icons
 
-Any host OS (Windows, Linux, macOS) can target any supported executable format:
+The compiler can emit several target formats from a host, but cross-generation
+is not execution proof. Release validation runs each native binary on its
+matching x86-64 OS:
 
 ```bash
-# Windows PE64 EXE with custom icon (embedded inline, works on macOS/Linux hosts too)
+# Windows PE64 EXE with custom icon
 pyfasm64 compile my_app/ --target win64 --icon my_app/icon.ico -o dist/my_app.exe
 
-# Linux ELF64 executable
+# Linux ELF64 executable (run on Linux x86-64)
 pyfasm64 compile my_app/ --target linux -o dist/my_app.elf
 
-# Apple macOS Mach-O 64 executable
+# Apple macOS Mach-O 64 executable (run on Intel macOS)
 pyfasm64 compile my_app/ --target macos -o dist/my_app.macho
 
 # Bare-metal x64 binary (MyOS)

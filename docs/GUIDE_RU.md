@@ -1,6 +1,11 @@
 # Полное профессиональное руководство по PyFASM64
 
-**PyFASM64** (пакет `pyfasm64` на PyPI, модули `pyfasm64` и `pyfasm`) — это AOT-компилятор (Ahead-of-Time) и бандлер для Python 3.8–3.16 (CPython, No-GIL `3.13t`–`3.16t`, PyPy `3.8`–`3.12`), который транслирует Python напрямую в чистый ассемблер **Flat Assembler (FASM) x86-64** и собирает нативные бинарники без GIL для Windows (`.exe`, `.dll`), Linux (ELF64), Apple macOS (Mach-O 64) и MyOS.
+**PyFASM64** (пакет `pyfasm64` на PyPI, модули `pyfasm64` и `pyfasm`) — это
+AOT-компилятор и бандлер для проверяемого подмножества Python. Он генерирует
+**Flat Assembler (FASM) x86-64** и собирает Windows PE64, Linux ELF64 и Intel
+macOS Mach-O. Режим Windows runtime bundle отдельно включает CPython; это не
+перевод сторонних пакетов в FASM. Apple ARM64 и universal binary пока не
+заявляются.
 
 ---
 

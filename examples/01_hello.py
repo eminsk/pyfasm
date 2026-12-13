@@ -1,10 +1,10 @@
 """PyFASM Example 01: Hello Native World
-Compiles standard Python into a standalone native x86-64 PE executable with zero runtime dependencies.
+Compiles a supported Python subset into a standalone native x86-64 PE executable.
 """
 
 def main():
     print("================================================================")
-    print("  PyFASM v1.1.0: Pure Native Machine Code (No GIL, No Python VM)")
+    print("  PyFASM: Native FASM Machine Code (no embedded CPython)")
     print("================================================================")
     
     # Basic arithmetic and variables

@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -308,6 +309,38 @@ class FasmRunner:
         return str(inc_path)
 
     @staticmethod
+    def _windows_fasm_path(path: Path) -> str:
+        """Return an FASM-compatible path on Windows.
+
+        FASM 1.73.x uses the ANSI file APIs for source, output and include
+        paths.  Prefer the short DOS path when available so a Unicode user
+        profile or checkout path cannot make an otherwise valid assembly
+        fail with ``source file not found``.
+        """
+        value = str(path)
+        if os.name != "nt" or all(ord(char) < 128 for char in value):
+            return value
+        try:
+            import ctypes
+
+            get_short_path = ctypes.windll.kernel32.GetShortPathNameW
+            get_short_path.argtypes = [
+                ctypes.c_wchar_p,
+                ctypes.c_wchar_p,
+                ctypes.c_uint32,
+            ]
+            get_short_path.restype = ctypes.c_uint32
+            buffer = ctypes.create_unicode_buffer(32768)
+            length = get_short_path(value, buffer, len(buffer))
+            if length:
+                short_value = buffer.value
+                if all(ord(char) < 128 for char in short_value):
+                    return short_value
+        except Exception:
+            pass
+        return value
+
+    @staticmethod
     def _ensure_case_folded_include(base_inc: Path) -> bool:
         """Creates symlinks for case-insensitive include resolution on case-sensitive filesystems (Linux)."""
         ok = True
@@ -392,17 +425,46 @@ class FasmRunner:
             fh.write(asm_content.replace('\r\n', '\n'))
 
         env = os.environ.copy()
-        env["INCLUDE"] = self.include_path
+        env["INCLUDE"] = self._windows_fasm_path(Path(self.include_path))
+
+        stage_dir = None
+        fasm_asm_path = asm_path
+        fasm_out_bin = out_bin
+        fasm_cwd = asm_path.parent
+        if os.name == "nt" and any(
+            any(ord(char) >= 128 for char in value)
+            for value in (
+                str(asm_path),
+                str(out_bin),
+                self.fasm_path,
+                self.include_path,
+            )
+        ):
+            # FASM's Windows build cannot open Unicode source/output paths on
+            # every system code page.  Assemble in an ASCII-named temporary
+            # directory and copy the result back using Python's Unicode APIs.
+            stage_dir = Path(tempfile.mkdtemp(prefix="pyfasm-fasm-"))
+            fasm_asm_path = stage_dir / "input.asm"
+            fasm_out_bin = stage_dir / "output.bin"
+            with open(fasm_asm_path, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(asm_content.replace('\r\n', '\n'))
+            fasm_cwd = stage_dir
 
         # FASM on Linux/macOS defaults to 16 MB of assembler memory, which is too
         # small for targets that embed large reserved areas (e.g. the MyOS heap).
-        cmd = [self.fasm_path, "-m", str(_fasm_memory_kb()), str(asm_path), str(out_bin)]
+        cmd = [
+            self._windows_fasm_path(Path(self.fasm_path)),
+            "-m",
+            str(_fasm_memory_kb()),
+            self._windows_fasm_path(fasm_asm_path),
+            self._windows_fasm_path(fasm_out_bin),
+        ]
 
         try:
             res = subprocess.run(
                 cmd,
                 env=env,
-                cwd=str(asm_path.parent),
+                cwd=self._windows_fasm_path(fasm_cwd),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -412,7 +474,7 @@ class FasmRunner:
                 arch_res = subprocess.run(
                     ["arch", "-x86_64"] + cmd,
                     env=env,
-                    cwd=str(asm_path.parent),
+                    cwd=str(fasm_cwd),
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,
@@ -421,7 +483,10 @@ class FasmRunner:
                 if arch_res.returncode == 0:
                     res = arch_res
 
-            success = (res.returncode == 0) and out_bin.exists()
+            success = (res.returncode == 0) and fasm_out_bin.exists()
+            if success and fasm_out_bin != out_bin:
+                shutil.copyfile(fasm_out_bin, out_bin)
+                success = out_bin.exists()
             log = res.stdout.strip()
             if not keep_asm and asm_file_path is None:
                 try:
@@ -435,14 +500,20 @@ class FasmRunner:
                     arch_res = subprocess.run(
                         ["arch", "-x86_64"] + cmd,
                         env=env,
-                        cwd=str(asm_path.parent),
+                        cwd=str(fasm_cwd),
                         stdout=subprocess.PIPE,
                         stderr=subprocess.STDOUT,
                         text=True,
                         check=False
                     )
-                    success = (arch_res.returncode == 0) and out_bin.exists()
+                    success = (arch_res.returncode == 0) and fasm_out_bin.exists()
+                    if success and fasm_out_bin != out_bin:
+                        shutil.copyfile(fasm_out_bin, out_bin)
+                        success = out_bin.exists()
                     return success, arch_res.stdout.strip()
                 except Exception:
                     pass
             return False, f"Execution failed: {e}"
+        finally:
+            if stage_dir is not None:
+                shutil.rmtree(stage_dir, ignore_errors=True)

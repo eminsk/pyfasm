@@ -33,6 +33,15 @@ from pyfasm.types import (
     FloatType, ListType, DictType, SetType, TupleType, InstanceType, ExceptionType, ExceptionArgsType, OptionalExceptionType, ExceptionArgType,
 )
 
+
+def _ast_text(node: ast.AST) -> str:
+    """Render an AST node on hosts both before and after Python 3.9."""
+    unparse = getattr(ast, "unparse", None)
+    if unparse is not None:
+        return unparse(node)
+    return ast.dump(node, annotate_fields=False)
+
+
 RESERVED_FASM_KEYWORDS: Set[str] = {
     # Registers
     "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
@@ -187,17 +196,35 @@ class X64CodeGen:
         self.lines: List[str] = []
         self._label_counter = 0
         self.current_func: Optional[FunctionSymbol] = None
+        # Module-body imports are copied when a function is entered.  Imports
+        # inside a function update this mapping at their source position.
+        self._active_import_aliases: Dict[str, str] = {}
         self.loop_stack: List[Tuple[str, str]] = []  # (start_label, end_label)
         self.try_stack: List[str] = []
-        self._native_labels = {safe_asm_label(name) for name in module.functions}
-        self._native_labels.update(safe_asm_label(fn.name) for fn in module.functions.values())
+        # Calls normally use the module-qualified label, but compatibility
+        # aliases are emitted as real jump labels too.  Register both forms
+        # so a legacy/raw call such as ``__exit__`` still receives generated
+        # status propagation instead of being treated as a foreign call.
+        self._native_labels = {
+            safe_asm_label(name) for name in module.functions
+        }
+        self._native_labels.update(
+            self._function_label(name) for name in module.functions
+        )
+        self._native_labels.update(
+            self._function_label(fn) for fn in module.functions.values()
+        )
         self.unresolved_symbols: Set[str] = set()
         self.unresolved_locations: Dict[str, Tuple[Optional[str], Optional[int], Optional[int], Optional[int]]] = {}
         self.diagnostics: List[CompilerDiagnostic] = list(getattr(module, "diagnostics", []))
         self.local_var_classes: Dict[str, str] = {}
-        self._class_ids: Dict[str, int] = {
-            cname: idx for idx, cname in enumerate(sorted(module.classes.keys()), start=1)
-        }
+        self._class_ids: Dict[str, int] = {}
+        class_object_ids: Dict[int, int] = {}
+        for cname in sorted(module.classes.keys()):
+            class_object_id = id(module.classes[cname])
+            if class_object_id not in class_object_ids:
+                class_object_ids[class_object_id] = len(class_object_ids) + 1
+            self._class_ids[cname] = class_object_ids[class_object_id]
         self._used_vcalls: Set[str] = set()
         self._container_repr_callbacks: Dict[str, str] = {}
         self.gui_control_id = 1000
@@ -215,6 +242,153 @@ class X64CodeGen:
                     object.__setattr__(argument, 'var_type', representation)
                     if argument.name in fn.local_vars:
                         object.__setattr__(fn.local_vars[argument.name], 'var_type', representation)
+
+    def _function_label(self, fn_or_name: Any) -> str:
+        """Return the unique assembler label for a function symbol or key."""
+        if isinstance(fn_or_name, str):
+            fn = self.module.functions.get(fn_or_name)
+            if fn is not None:
+                name = getattr(fn, "asm_name", "") or fn_or_name
+            else:
+                name = fn_or_name
+        else:
+            fn = fn_or_name
+            name = getattr(fn, "asm_name", "") or getattr(fn, "name", "")
+        return safe_asm_label(name)
+
+    def _current_module_prefix(self) -> str:
+        return getattr(self.current_func, "module_prefix", "") if self.current_func else ""
+
+    def _resolve_global_name(self, name: str) -> str:
+        """Resolve a module-local global without allowing short-name clashes."""
+        aliases = self._active_import_aliases or (
+            getattr(self.current_func, "import_aliases", {})
+            if self.current_func else {}
+        ) or {}
+        imported = aliases.get(name)
+        if imported and imported in self.module.global_vars:
+            return imported
+        prefix = self._current_module_prefix()
+        if prefix:
+            qualified = f"{prefix}_{name}"
+            if qualified in self.module.global_vars:
+                return qualified
+        return name
+
+    def _resolve_function_name(self, name: str) -> str:
+        """Resolve a direct function reference in the current module/import scope."""
+        if self.current_func and name in getattr(self.current_func, "local_vars", {}):
+            return name
+        prefix = self._current_module_prefix()
+        qualified = f"{prefix}_{name}" if prefix else ""
+        if qualified and qualified in self.module.functions:
+            return qualified
+        if not prefix:
+            # Entry-module definitions own their unqualified spelling.  This
+            # must win over an imported compatibility alias such as
+            # ``from a import Box`` when the entry module later defines its
+            # own ``Box``.
+            local_fn = self.module.functions.get(name)
+            if local_fn is not None and getattr(local_fn, "module_prefix", "") == prefix:
+                return name
+            local_cls = self.module.classes.get(name)
+            if local_cls is not None and getattr(local_cls, "module_prefix", "") == prefix:
+                return name
+        if self.current_func:
+            aliases = self._active_import_aliases or getattr(
+                self.current_func, "import_aliases", {}
+            ) or {}
+            target = aliases.get(name)
+            if target and target in self.module.functions:
+                return target
+        return name
+
+    @staticmethod
+    def _dotted_name(node: Optional[ast.AST]) -> Optional[str]:
+        if isinstance(node, ast.Name):
+            return node.id
+        if isinstance(node, ast.Attribute):
+            parent = X64CodeGen._dotted_name(node.value)
+            return f"{parent}.{node.attr}" if parent else None
+        return None
+
+    def _module_path_prefix(self, node: Optional[ast.AST]) -> Optional[str]:
+        """Resolve a module expression (including ``pkg.sub``) to its prefix."""
+        dotted = self._dotted_name(node)
+        if not dotted:
+            return None
+        aliases = getattr(self.current_func, "import_aliases", {}) if self.current_func else {}
+        aliases = self._active_import_aliases or aliases or {}
+        module_prefixes = getattr(self.module, "module_prefixes", {}) or {}
+        if dotted in module_prefixes:
+            return module_prefixes[dotted]
+        if dotted in aliases:
+            candidate = aliases[dotted]
+            if candidate in module_prefixes.values() or any(
+                key == candidate for key in module_prefixes
+            ):
+                return candidate
+            return candidate or None
+
+        parts = dotted.split(".")
+        mapped_root = aliases.get(parts[0], parts[0])
+        candidate_name = ".".join([mapped_root] + parts[1:]) if mapped_root else dotted
+        if candidate_name in module_prefixes:
+            return module_prefixes[candidate_name]
+        candidate_prefix = "_".join(
+            [mapped_root] + parts[1:]
+        ) if mapped_root else dotted.replace(".", "_")
+        if candidate_prefix in module_prefixes.values():
+            return candidate_prefix
+        return None
+
+    def _module_function_name(self, receiver: Optional[ast.AST], attr: str) -> Optional[str]:
+        prefix = self._module_path_prefix(receiver)
+        if not prefix:
+            return None
+        candidate = f"{prefix}_{attr}"
+        return candidate if candidate in self.module.functions else None
+
+    def _module_class_name(self, receiver: Optional[ast.AST], attr: str) -> Optional[str]:
+        prefix = self._module_path_prefix(receiver)
+        if not prefix:
+            return None
+        candidate = f"{prefix}_{attr}"
+        return candidate if candidate in self.module.classes else None
+
+    def _class_reference_name(self, node: Optional[ast.AST]) -> Optional[str]:
+        """Resolve a class expression without falling back to short names.
+
+        A merged project can contain ``a.Box`` and ``b.Box`` at the same time.
+        Class attributes and static/class methods must therefore use the
+        qualified class object selected by the source expression, rather than
+        the first matching short name in ``module.classes``.
+        """
+        if isinstance(node, ast.Attribute):
+            return self._module_class_name(node.value, node.attr)
+        if not isinstance(node, ast.Name):
+            return None
+        if (
+            getattr(self.current_func, "is_classmethod", False)
+            and self.current_func
+            and self.current_func.args
+            and node.id == self.current_func.args[0].name
+        ):
+            return self.current_func.class_name
+        aliases = self._active_import_aliases or (
+            getattr(self.current_func, "import_aliases", {})
+            if self.current_func else {}
+        ) or {}
+        aliased = aliases.get(node.id)
+        if aliased in self.module.classes:
+            return aliased
+        if node.id in self.module.classes:
+            cls_sym = self.module.classes[node.id]
+            current_prefix = self._current_module_prefix()
+            owner_prefix = getattr(cls_sym, "module_prefix", "")
+            if owner_prefix == current_prefix:
+                return node.id
+        return None
 
     def get_or_create_float(self, val: float) -> str:
         target_bits = struct.pack("<d", float(val))
@@ -278,10 +452,13 @@ class X64CodeGen:
             var = self.current_func.local_vars.get(name)
             if var:
                 return f"[rbp - {var.stack_offset}]", var.var_type
-        if name in self.module.global_vars:
-            gtype = getattr(self.module, "global_var_types", {}).get(name)
+        global_name = self._resolve_global_name(name)
+        if global_name in self.module.global_vars:
+            gtype = getattr(self.module, "global_var_types", {}).get(global_name)
+            if gtype is None:
+                gtype = getattr(self.module, "global_var_types", {}).get(name)
             if gtype is not None:
-                return f"[{safe_global_label(name)}]", gtype
+                return f"[{safe_global_label(global_name)}]", gtype
         return None
 
     def _widget_kind(self, node: Optional[ast.AST]) -> Optional[str]:
@@ -489,7 +666,7 @@ class X64CodeGen:
         end_col = getattr(node, "end_col_offset", None)
         self.diagnostics.append(CompilerDiagnostic(
             severity="error", code="E3003",
-            message=f"Attribute '{ast.unparse(node)}' has no native implementation",
+            message=f"Attribute '{_ast_text(node)}' has no native implementation",
             file_path=src_file, lineno=ln,
             col_offset=col + 1 if col is not None else None,
             end_col_offset=end_col + 1 if end_col is not None and getattr(node, "end_lineno", ln) == ln else None,
@@ -807,7 +984,10 @@ class X64CodeGen:
         if self.try_stack:
             self.emit(f"jmp {self.try_stack[-1]}")
         elif self.current_func:
-            self.emit(f"jmp .error_epilog_{safe_asm_label(self.current_func.name)}", "propagate to generated caller")
+            self.emit(
+                f"jmp .error_epilog_{self._function_label(self.current_func)}",
+                "propagate to generated caller",
+            )
         else:
             self.emit("jmp _pyfasm_unhandled_native_exception")
 
@@ -818,7 +998,10 @@ class X64CodeGen:
         if self.try_stack:
             self.emit(f"jmp {self.try_stack[-1]}", "unwind to local bare handler")
         elif self.current_func:
-            self.emit(f"jmp .error_epilog_{safe_asm_label(self.current_func.name)}", "forward exception status")
+            self.emit(
+                f"jmp .error_epilog_{self._function_label(self.current_func)}",
+                "forward exception status",
+            )
         else:
             self.emit("jmp _pyfasm_unhandled_native_exception")
         self.emit_raw(f"{success}:")
@@ -1074,14 +1257,27 @@ class X64CodeGen:
             if curr in visited:
                 continue
             visited.add(curr)
-            cand = f"{curr}_{method_name}"
-            if cand in self.module.functions:
-                return cand
             cls_sym = self.module.classes.get(curr)
             if cls_sym:
+                # The class symbol is authoritative.  Looking only at the
+                # merged function dictionary lets ``a.Box.value`` resolve to
+                # ``b_Box_value`` when both modules define ``Box.value`` and
+                # the short compatibility key was installed first.
+                direct = cls_sym.methods.get(method_name)
+                if direct is not None:
+                    direct_name = getattr(direct, "name", "") or f"{curr}_{method_name}"
+                    if direct_name in self.module.functions:
+                        return direct_name
+                cand = f"{curr}_{method_name}"
+                if cand in self.module.functions:
+                    return cand
                 for base in cls_sym.bases:
                     if base not in visited:
                         queue.append(base)
+            else:
+                cand = f"{curr}_{method_name}"
+                if cand in self.module.functions:
+                    return cand
         return None
 
     def resolve_property(self, cls_name: Optional[str], prop_name: str) -> Optional[Any]:
@@ -1177,17 +1373,38 @@ class X64CodeGen:
                         return cvt.class_name
                 if fid == "_pyfasm_cell_set" and len(node.args) >= 2:
                     return self.resolve_instance_class(node.args[1])
+                resolved_fid = self._resolve_function_name(fid)
+                if resolved_fid in self.module.classes:
+                    return resolved_fid
                 if fid in self.module.classes:
                     return fid
                 if getattr(self.current_func, "is_classmethod", False) and self.current_func and self.current_func.args:
                     if fid == self.current_func.args[0].name:
                         return self.current_func.class_name
-                if fid in self.module.functions:
-                    rt = self.module.functions[fid].return_type
+                if resolved_fid in self.module.functions:
+                    rt = self.module.functions[resolved_fid].return_type
                     if isinstance(rt, InstanceType):
                         return rt.class_name
             elif isinstance(node.func, ast.Attribute):
                 attr = node.func.attr
+                module_class = self._module_class_name(node.func.value, attr)
+                if module_class:
+                    return module_class
+                class_ref = self._class_reference_name(node.func.value)
+                if class_ref:
+                    method_name = self.resolve_class_method(class_ref, attr)
+                    if method_name and method_name in self.module.functions:
+                        fn_sym = self.module.functions[method_name]
+                        if isinstance(fn_sym.return_type, InstanceType):
+                            return fn_sym.return_type.class_name
+                        if (
+                            getattr(fn_sym, "is_classmethod", False)
+                            and (
+                                isinstance(fn_sym.return_type, InstanceType)
+                                or fn_sym.return_type == TYPE_VOID
+                            )
+                        ):
+                            return class_ref
                 if isinstance(node.func.value, ast.Name) and node.func.value.id in self.module.classes:
                     target_cls = node.func.value.id
                     m = self.resolve_class_method(target_cls, attr)
@@ -1212,6 +1429,9 @@ class X64CodeGen:
                                 return rt.class_name
             return None
         if isinstance(node, ast.Attribute):
+            class_ref = self._class_reference_name(node)
+            if class_ref:
+                return class_ref
             owner_cls = self.resolve_instance_class(node.value)
             if not owner_cls and isinstance(node.value, ast.Name) and node.value.id in self.module.classes:
                 owner_cls = node.value.id
@@ -1838,7 +2058,7 @@ class X64CodeGen:
         if cls_name and self._method_has_polymorphic_impls(cls_name, vcall_key):
             self._used_vcalls.add(vcall_key)
             return self._vcall_label(vcall_key)
-        return safe_asm_label(concrete_target)
+        return self._function_label(concrete_target)
 
     def _emit_truthy_check(self, expr: ast.AST, lbl_false: str) -> None:
         """Evaluate `expr` and jump to `lbl_false` when falsy per Python semantics."""
@@ -1871,7 +2091,7 @@ class X64CodeGen:
                 target_fn = bool_m or len_m
                 self.emit("mov rcx, rax", f"pass self to {'__bool__' if bool_m else '__len__'}")
                 self.emit("sub rsp, 32", "shadow space")
-                self.emit(f"call {safe_asm_label(target_fn)}")
+                self.emit(f"call {self._function_label(target_fn)}")
                 self.emit("add rsp, 32")
                 self.emit("test rax, rax")
                 self.emit(f"jz {lbl_false}")
@@ -2773,12 +2993,15 @@ class X64CodeGen:
             lines.append("    lea rax, [_pyfasm_attr_table]")
             lines.append("    mov [_pyfasm_attr_table_ptr], rax")
 
-            if hasattr(self.module, "module_inits") and self.module.module_inits:
-                lines.append("    ; Initialize imported modules in topological dependency order")
-                for minit in self.module.module_inits:
-                    lines.append(f"    call {safe_asm_label(minit)}")
-                    lines.append("    test edx, edx")
-                    lines.append("    jnz _pyfasm_unhandled_native_exception")
+            # Imported module bodies are called by their Import/ImportFrom AST
+            # statements.  Only the entry module's synthetic initializer
+            # (used when an explicit ``main`` function exists) belongs here;
+            # calling every discovered initializer eagerly breaks imports
+            # inside functions and executes code before its source position.
+            if "_pyfasm_top_level_init" in self.module.functions:
+                lines.append("    call _pyfasm_top_level_init")
+                lines.append("    test edx, edx")
+                lines.append("    jnz _pyfasm_unhandled_native_exception")
 
             if self.module.main_func:
                 lines.append("    call main")
@@ -2818,29 +3041,23 @@ class X64CodeGen:
             if name not in fn_to_names[fn_id]:
                 fn_to_names[fn_id].append(name)
 
-        seen_funcs = set()
+        seen_funcs: Set[int] = set()
         for fn_id, names in fn_to_names.items():
             fn = next(f for f in self.module.functions.values() if id(f) == fn_id)
-            if fn.name in seen_funcs:
-                # Function body already emitted — but we still need alias labels
-                # for any extra names that weren't emitted as labels yet.
-                fn_lbl = safe_asm_label(fn.name)
-                for alias in names:
-                    if alias != fn.name:
-                        safe_alias = safe_asm_label(alias)
-                        if safe_alias != fn_lbl:
-                            self.emit_raw(f"{safe_alias}:")
-                            self.emit(f"jmp {fn_lbl}", f"alias for {fn.name}")
-                            self.emit_raw("")
+            if fn_id in seen_funcs:
                 continue
-            seen_funcs.add(fn.name)
-            if fn.class_name:
-                filtered_names = [n for n in names if n.startswith(f"{fn.class_name}_") or f"_{fn.class_name}_" in n]
-                if not filtered_names:
-                    filtered_names = [fn.name]
-            else:
-                filtered_names = names
-            self._generate_function(fn, aliases=filtered_names)
+            seen_funcs.add(fn_id)
+            fn_lbl = self._function_label(fn)
+            self._generate_function(fn, aliases=[fn_lbl])
+            # Keep short/import aliases as real labels, but never let an
+            # alias select another module's body when two modules both define
+            # ``f``.
+            for alias in names:
+                safe_alias = safe_asm_label(alias)
+                if safe_alias != fn_lbl:
+                    self.emit_raw(f"{safe_alias}:")
+                    self.emit(f"jmp {fn_lbl}", f"alias for {fn.name}")
+                    self.emit_raw("")
 
         self._emit_vcall_trampolines()
         self.emit_raw("_pyfasm_funcs_end:")
@@ -2917,6 +3134,26 @@ class X64CodeGen:
             return build_icon_rsrc_section(self.icon_path)
         return ""
 
+    def _assemble_macos_layout(
+        self, header: str, runtime: str, entry: str, funcs: str, data: str
+    ) -> str:
+        """Assemble macOS Mach-O sections in strict W^X segment order (__TEXT, __DATA, __LINKEDIT)."""
+        return (
+            f"{header}\n\n"
+            f"{runtime}\n\n"
+            f"{entry}\n\n"
+            f"{funcs}\n"
+            "_pyfasm_code_end:\n\n"
+            "align 16384\n"
+            "_pyfasm_data_start:\n"
+            f"{data}\n"
+            "_pyfasm_data_end:\n\n"
+            "align 16384\n"
+            "_pyfasm_linkedit_start:\n"
+            "    dq 0, 0\n"
+            "_pyfasm_file_end:\n"
+        )
+
     def generate_modular(self) -> Dict[str, str]:
         """
         Generates clean, modular FASM source files:
@@ -2941,11 +3178,6 @@ class X64CodeGen:
 
 {funcs_body}
 """
-        constants_inc = f"""; ============================================================
-; PyFASM Modular Assembly: Constants & Static Data
-; ============================================================
-{self._get_data_section()}
-"""
         runtime_inc = f"""; ============================================================
 ; PyFASM Modular Assembly: Native Runtime & GUI Engine
 ; ============================================================
@@ -2958,6 +3190,11 @@ class X64CodeGen:
 """
         header = self._get_runtime_header()
         entry = self._get_entry_point()
+        constants_inc = f"""; ============================================================
+; PyFASM Modular Assembly: Constants & Static Data
+; ============================================================
+{self._get_data_section()}
+"""
 
         if self.target in ("win64", "dll"):
             main_asm = f"""; ============================================================
@@ -2974,6 +3211,20 @@ include 'runtime.inc'
 include 'functions.inc'
 include 'imports.inc'
 """
+        elif self.target in ("macos", "apple"):
+            banner = (
+                "; ============================================================\n"
+                "; PyFASM Modular Assembly Master Entrypoint\n"
+                f"; Target: {self.target.upper()}\n"
+                "; ============================================================\n"
+            )
+            main_asm = banner + self._assemble_macos_layout(
+                header,
+                "include 'runtime.inc'",
+                entry,
+                "include 'functions.inc'",
+                "include 'constants.inc'",
+            )
         else:
             main_asm = f"""; ============================================================
 ; PyFASM Modular Assembly Master Entrypoint
@@ -3016,23 +3267,26 @@ include 'functions.inc'
         header = self._get_runtime_header()
         entry = self._get_entry_point()
         funcs = self._get_functions_section()
-        data = self._get_data_section()
         runtime = self._get_runtime_code()
+        data = self._get_data_section()
         imports = self._get_imports_section()
         rsrc = self._get_resources_section(use_relative_icon=relative_icon)
-        raw_parts = [header, data, entry, funcs, runtime, imports]
-        if rsrc:
-            raw_parts.append(rsrc)
-        if self.target == "dll":
-            raw_parts.append(
-                "section '.reloc' fixups data readable discardable\n"
-                "if $=$$\n"
-                "    dd 0, 8\n"
-                "end if\n"
-            )
-        elif self.target == "myos":
-            raw_parts.append("align 16\n_pyfasm_myos_heap_base:\n")
-        raw = "\n".join(raw_parts)
+        if self.target in ("macos", "apple"):
+            raw = self._assemble_macos_layout(header, runtime, entry, funcs, data)
+        else:
+            raw_parts = [header, data, entry, funcs, runtime, imports]
+            if rsrc:
+                raw_parts.append(rsrc)
+            if self.target == "dll":
+                raw_parts.append(
+                    "section '.reloc' fixups data readable discardable\n"
+                    "if $=$$\n"
+                    "    dd 0, 8\n"
+                    "end if\n"
+                )
+            elif self.target == "myos":
+                raw_parts.append("align 16\n_pyfasm_myos_heap_base:\n")
+            raw = "\n".join(raw_parts)
         from pyfasm.optimizer import optimize_fasm_code
         return optimize_fasm_code(raw)
 
@@ -3042,7 +3296,8 @@ include 'functions.inc'
         self.emit("mov ecx, 2048", f"allocate 2048 bytes for class '{cls_sym.name}' instance")
         self.emit("call _pyfasm_alloc")
         self.emit(f"mov [rbp - {self_slot}], rax", "save self instance pointer")
-        cid = self._class_ids.get(cls_sym.name, 0)
+        class_key = getattr(cls_sym, "qualified_name", "") or cls_sym.name
+        cid = self._class_ids.get(class_key, self._class_ids.get(cls_sym.name, 0))
         if cid:
             self.emit("mov r10, 505946434C535447h", f"class tag PYFCLSTG for '{cls_sym.name}'")
             self.emit("mov [rax + 2032], r10")
@@ -3073,12 +3328,12 @@ include 'functions.inc'
             self.emit("mov [_pyfasm_last_gui_instance], rax", "store GUI instance pointer for callbacks")
 
         # Call __init__ if present (including inherited __init__)
-        init_target = self.resolve_class_method(cls_sym.name, "__init__", skip_cls=False)
+        init_target = self.resolve_class_method(class_key, "__init__", skip_cls=False)
         if not init_target:
-            if f"{cls_sym.name}___init__" in self.module.functions:
-                init_target = f"{cls_sym.name}___init__"
+            if f"{class_key}___init__" in self.module.functions:
+                init_target = f"{class_key}___init__"
             elif "__init__" in cls_sym.methods:
-                init_target = f"{cls_sym.name}___init__"
+                init_target = getattr(cls_sym.methods["__init__"], "name", "") or f"{class_key}___init__"
 
         if init_target:
             extra_args = list(self.current_func.args[3:]) if (self.current_func and len(self.current_func.args) > 3) else []
@@ -3093,15 +3348,18 @@ include 'functions.inc'
             self.emit("mov r8, [rbp - 16]", "pass arg 2")
             self.emit("mov r9, [rbp - 24]", "pass arg 3")
             self.emit("sub rsp, 32", "shadow space for __init__")
-            self.emit(f"call {safe_asm_label(init_target)}")
+            self.emit(f"call {self._function_label(init_target)}")
             self.emit(f"add rsp, {32 + len(extra_args) * 8 + pad}", "cleanup __init__ call")
 
         self.emit(f"mov rax, [rbp - {self_slot}]", "return instance self pointer")
 
     def _generate_function(self, fn: FunctionSymbol, aliases: Optional[List[str]] = None) -> None:
         self._prepare_exception_slots(fn)
+        previous_aliases = self._active_import_aliases
+        self._active_import_aliases = dict(getattr(fn, "import_aliases", {}) or {})
         if getattr(fn, "is_generator", False):
             self._generate_generator_function(fn, aliases)
+            self._active_import_aliases = previous_aliases
             return
 
         self.current_func = fn
@@ -3120,7 +3378,7 @@ include 'functions.inc'
         self.emit_raw("; ============================================================")
         self.emit_raw(f"; Function: {fn.name}")
         self.emit_raw("; ============================================================")
-        fn_lbl = safe_asm_label(fn.name)
+        fn_lbl = self._function_label(fn)
         if aliases:
             for alias in aliases:
                 self.emit_raw(f"{safe_asm_label(alias)}:")
@@ -3194,6 +3452,19 @@ include 'functions.inc'
             self.emit(f"mov [rbp - {off}], {reg}", f"save callee-saved {reg}")
         self._emit_context_capture()
 
+        # A module initializer can be reached from several import sites (and
+        # from a circular import).  Python executes a module body at most once
+        # per import transaction; the guard is set before running the body so
+        # cycles observe the partially initialized module rather than recurse
+        # forever.
+        if fn.name.startswith("_pyfasm_modinit_"):
+            mod_prefix = fn.name[len("_pyfasm_modinit_"):]
+            guard = f"_pyfasm_init_guard_{mod_prefix}"
+            if guard in self.module.global_vars:
+                self.emit(f"cmp qword [{safe_global_label(guard)}], 0")
+                self.emit(f"jne .epilog_{fn_lbl}")
+                self.emit(f"mov qword [{safe_global_label(guard)}], 1")
+
         # Spill arguments to their local stack slots
         arg_regs = ["rcx", "rdx", "r8", "r9"]
         for idx, arg in enumerate(fn.args):
@@ -3211,9 +3482,9 @@ include 'functions.inc'
         self.lines.extend(body_lines)
 
         # Epilog
-        self.emit_raw(f".epilog_{safe_asm_label(fn.name)}:")
+        self.emit_raw(f".epilog_{fn_lbl}:")
         self.emit("xor edx, edx", "generated-call success status")
-        self.emit_raw(f".error_epilog_{safe_asm_label(fn.name)}:")
+        self.emit_raw(f".error_epilog_{fn_lbl}:")
         self._emit_context_sync(inherited=True)
         for reg, off in reversed(save_offsets):
             self.emit(f"mov {reg}, [rbp - {off}]", f"restore callee-saved {reg}")
@@ -3222,9 +3493,10 @@ include 'functions.inc'
         self.emit("ret")
         self.emit_raw("")
         self.current_func = None
+        self._active_import_aliases = previous_aliases
 
     def _generate_generator_function(self, fn: FunctionSymbol, aliases: Optional[List[str]] = None) -> None:
-        fn_lbl = safe_asm_label(fn.name)
+        fn_lbl = self._function_label(fn)
         self.emit_raw("; ============================================================")
         self.emit_raw(f"; Generator Constructor: {fn.name}")
         self.emit_raw("; ============================================================")
@@ -3345,7 +3617,7 @@ include 'functions.inc'
     def _generate_yield(self, node: ast.Yield) -> None:
         self.yield_counter += 1
         y_id = self.yield_counter
-        fn_lbl = safe_asm_label(self.current_func.name)
+        fn_lbl = self._function_label(self.current_func)
 
         if node.value:
             self._generate_expr(node.value)
@@ -3370,13 +3642,31 @@ include 'functions.inc'
         """Emits exit jump from current function or generator."""
         if not self.current_func:
             return
-        fn_lbl = safe_asm_label(self.current_func.name)
+        fn_lbl = self._function_label(self.current_func)
         if getattr(self.current_func, "is_generator", False):
             self.emit(f"jmp .{fn_lbl}_done", "exit terminates generator")
         else:
             self.emit(f"jmp .epilog_{fn_lbl}")
 
     def _generate_statement(self, stmt: ast.stmt) -> None:
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            # Imports are executable statements.  Dependency discovery has
+            # already attached the package/module initializer chain to the
+            # node, so emit it here rather than eagerly from the process entry
+            # point.  This preserves imports inside functions and source
+            # order, while initializer guards make repeated/cyclic imports
+            # harmless.
+            self._active_import_aliases.update(
+                getattr(stmt, "_pyfasm_import_aliases", {}) or {}
+            )
+            for init_name in getattr(stmt, "_pyfasm_init_names", ()) or ():
+                if init_name not in self.module.functions:
+                    continue
+                self.emit("sub rsp, 32", "shadow space for module initializer")
+                self.emit(f"call {self._function_label(init_name)}")
+                self.emit("add rsp, 32", "restore initializer shadow space")
+            return
+
         payload_types = (ExceptionArgType, ExceptionArgsType)
         if isinstance(stmt, ast.Delete) and any(isinstance(self._infer_expr_type(target), payload_types) for target in stmt.targets):
             self._exception_semantics_error(stmt, "Deleting a native tagged exception payload reference is not implemented")
@@ -3505,7 +3795,8 @@ include 'functions.inc'
                                 self._emit_float_store_coerce(tgt_elt, var.var_type)
                                 self.emit(f"mov [rbp - {var.stack_offset}], rax", f"assign {var.name}")
                             elif (self.current_func and hasattr(self.current_func, "global_names") and tgt_elt.id in self.current_func.global_names) or (tgt_elt.id in self.module.global_vars):
-                                self.emit(f"mov [{safe_global_label(tgt_elt.id)}], rax", f"store global {tgt_elt.id}")
+                                global_name = self._resolve_global_name(tgt_elt.id)
+                                self.emit(f"mov [{safe_global_label(global_name)}], rax", f"store global {global_name}")
                         elif isinstance(tgt_elt, ast.Attribute):
                             # self.attr = unpacked: store into instance field
                             self.emit("push rax", "save unpacked value")
@@ -3538,7 +3829,8 @@ include 'functions.inc'
                             if var:
                                 self.emit(f"mov [rbp - {var.stack_offset}], rax", f"assign {var.name}")
                             elif (self.current_func and hasattr(self.current_func, "global_names") and tgt.id in self.current_func.global_names) or (tgt.id in self.module.global_vars):
-                                self.emit(f"mov [{safe_global_label(tgt.id)}], rax", f"store global {tgt.id}")
+                                global_name = self._resolve_global_name(tgt.id)
+                                self.emit(f"mov [{safe_global_label(global_name)}], rax", f"store global {global_name}")
 
                     for idx, tgt in enumerate(suffix_targets):
                         offset_from_end = n_suffix - idx
@@ -3550,7 +3842,8 @@ include 'functions.inc'
                             if var:
                                 self.emit(f"mov [rbp - {var.stack_offset}], rax", f"assign {var.name}")
                             elif (self.current_func and hasattr(self.current_func, "global_names") and tgt.id in self.current_func.global_names) or (tgt.id in self.module.global_vars):
-                                self.emit(f"mov [{safe_global_label(tgt.id)}], rax", f"store global {tgt.id}")
+                                global_name = self._resolve_global_name(tgt.id)
+                                self.emit(f"mov [{safe_global_label(global_name)}], rax", f"store global {global_name}")
 
                     lbl_star_ok = self.new_label("star_len_ok")
                     lbl_star_done = self.new_label("star_done")
@@ -3587,7 +3880,8 @@ include 'functions.inc'
                         if var:
                             self.emit(f"mov [rbp - {var.stack_offset}], rax", f"assign {var.name}")
                         elif (self.current_func and hasattr(self.current_func, "global_names") and starred_target.id in self.current_func.global_names) or (starred_target.id in self.module.global_vars):
-                            self.emit(f"mov [{safe_global_label(starred_target.id)}], rax", f"store global {starred_target.id}")
+                            global_name = self._resolve_global_name(starred_target.id)
+                            self.emit(f"mov [{safe_global_label(global_name)}], rax", f"store global {global_name}")
                     return
                 else:
                     self._generate_expr(stmt.value)
@@ -3604,7 +3898,8 @@ include 'functions.inc'
                             if var:
                                 self.emit(f"mov [rbp - {var.stack_offset}], rax", f"assign {var.name}")
                             elif (self.current_func and hasattr(self.current_func, "global_names") and tgt_elt.id in self.current_func.global_names) or (tgt_elt.id in self.module.global_vars):
-                                self.emit(f"mov [{safe_global_label(tgt_elt.id)}], rax", f"store global {tgt_elt.id}")
+                                global_name = self._resolve_global_name(tgt_elt.id)
+                                self.emit(f"mov [{safe_global_label(global_name)}], rax", f"store global {global_name}")
                         elif isinstance(tgt_elt, ast.Attribute):
                             self.emit("push rax", "save unpacked value")
                             self._generate_expr(tgt_elt.value)
@@ -3668,11 +3963,8 @@ include 'functions.inc'
                             object.__setattr__(var, "var_type", TYPE_FLOAT)
                         self.emit(f"mov [rbp - {var.stack_offset}], rax", f"assign {var.name}")
                     elif (self.current_func and hasattr(self.current_func, "global_names") and target.id in self.current_func.global_names) or (target.id in self.module.global_vars):
-                        self.emit(f"mov [{safe_global_label(target.id)}], rax", f"store global {target.id}")
-                        if self.current_func and self.current_func.name.startswith("_pyfasm_modinit_"):
-                            curr_mod = self.current_func.name[len("_pyfasm_modinit_"):]
-                            if f"{curr_mod}_{target.id}" in self.module.global_vars:
-                                self.emit(f"mov [{safe_global_label(f'{curr_mod}_{target.id}')}], rax", f"store module global {curr_mod}_{target.id}")
+                        global_name = self._resolve_global_name(target.id)
+                        self.emit(f"mov [{safe_global_label(global_name)}], rax", f"store global {global_name}")
                 elif isinstance(target, ast.Subscript):
                     if isinstance(target.value, ast.Attribute) and getattr(target.value, "attr", None) == "rcParams":
                         self.emit("xor eax, eax", "safe no-op for rcParams configuration")
@@ -3849,6 +4141,17 @@ include 'functions.inc'
                             continue
 
                     # Check if target is a module global attribute (e.g. config.TIMEOUT = 100 or typing._check_generic = ...)
+                    module_prefix = self._module_path_prefix(target.value)
+                    if module_prefix:
+                        namespaced = f"{module_prefix}_{target.attr}"
+                        if namespaced not in self.module.global_vars:
+                            self.module.global_vars[namespaced] = 0
+                        self.emit(
+                            f"mov [{safe_global_label(namespaced)}], rax",
+                            f"assign module global {namespaced}",
+                        )
+                        continue
+
                     mod_name = target.value.id if isinstance(target.value, ast.Name) else None
                     is_mod_or_cls = False
                     if mod_name:
@@ -3860,8 +4163,6 @@ include 'functions.inc'
                         if namespaced not in self.module.global_vars:
                             self.module.global_vars[namespaced] = 0
                         self.emit(f"mov [{safe_global_label(namespaced)}], rax", f"assign module global {namespaced}")
-                        if target.attr in self.module.global_vars:
-                            self.emit(f"mov [{safe_global_label(target.attr)}], rax", f"assign global {target.attr}")
                     else:
                         # Check if property setter exists
                         prop = self.resolve_property_for_expr(target.value, target.attr)
@@ -4036,7 +4337,8 @@ include 'functions.inc'
                     if var:
                         self.emit(f"mov rcx, [rbp - {var.stack_offset}]", f"load {var.name}")
                     else:
-                        self.emit(f"mov rcx, [{safe_global_label(stmt.target.id)}]", f"load global {stmt.target.id}")
+                        global_name = self._resolve_global_name(stmt.target.id)
+                        self.emit(f"mov rcx, [{safe_global_label(global_name)}]", f"load global {global_name}")
                     self.emit("pop rdx", "restore rhs")
                     self.emit("sub rsp, 32", "shadow space")
                     self.emit(f"call {self._method_call_target(tgt_cls, aug_key, aug_m)}")
@@ -4044,7 +4346,8 @@ include 'functions.inc'
                     if var:
                         self.emit(f"mov [rbp - {var.stack_offset}], rax", f"update {var.name}")
                     else:
-                        self.emit(f"mov [{safe_global_label(stmt.target.id)}], rax", f"update global {stmt.target.id}")
+                        global_name = self._resolve_global_name(stmt.target.id)
+                        self.emit(f"mov [{safe_global_label(global_name)}], rax", f"update global {global_name}")
                 elif var:
                     if var.var_type.is_str() and isinstance(stmt.op, ast.Add):
                         self.emit(f"mov rcx, [rbp - {var.stack_offset}]", f"load {var.name}")
@@ -4063,13 +4366,15 @@ include 'functions.inc'
                         self._generate_binop_instr(stmt.op)
                         self.emit(f"mov [rbp - {var.stack_offset}], rax", f"update {var.name}")
                 elif is_global:
-                    self.emit(f"mov rax, [{safe_global_label(stmt.target.id)}]", f"load global {stmt.target.id}")
+                    global_name = self._resolve_global_name(stmt.target.id)
+                    self.emit(f"mov rax, [{safe_global_label(global_name)}]", f"load global {global_name}")
                     self.emit("push rax")
                     self._generate_expr(stmt.value)
                     self.emit("mov r11, rax")
                     self.emit("pop rax")
                     self._generate_binop_instr(stmt.op)
-                    self.emit(f"mov [{safe_global_label(stmt.target.id)}], rax", f"update global {stmt.target.id}")
+                    global_name = self._resolve_global_name(stmt.target.id)
+                    self.emit(f"mov [{safe_global_label(global_name)}], rax", f"update global {global_name}")
             elif isinstance(stmt.target, ast.Subscript):
                 slice_unwrapped = _unwrap_slice(stmt.target.slice)
                 is_list_target = False
@@ -4708,8 +5013,13 @@ include 'functions.inc'
             var = self.current_func.local_vars.get(target_node.id) if self.current_func else None
             if var:
                 self.emit(f"mov [rbp - {var.stack_offset}], {value_reg}", f"assign {var.name}")
-            elif target_node.id in self.module.global_vars:
-                self.emit(f"mov [{safe_global_label(target_node.id)}], {value_reg}", f"assign global {target_node.id}")
+            else:
+                global_name = self._resolve_global_name(target_node.id)
+                if global_name in self.module.global_vars:
+                    self.emit(
+                        f"mov [{safe_global_label(global_name)}], {value_reg}",
+                        f"assign global {global_name}",
+                    )
         elif isinstance(target_node, (ast.Attribute, ast.Subscript)):
             # Reuse ordinary assignment semantics, including descriptors and
             # receiver/index evaluation after the incoming value.
@@ -4735,9 +5045,11 @@ include 'functions.inc'
                     if e_var:
                         self.emit(f"mov rax, [r10 + {idx * 8 + 8}]", f"unpack {elt.id}")
                         self.emit(f"mov [rbp - {e_var.stack_offset}], rax")
-                    elif elt.id in self.module.global_vars:
-                        self.emit(f"mov rax, [r10 + {idx * 8 + 8}]", f"unpack global {elt.id}")
-                        self.emit(f"mov [{safe_global_label(elt.id)}], rax")
+                    else:
+                        global_name = self._resolve_global_name(elt.id)
+                        if global_name in self.module.global_vars:
+                            self.emit(f"mov rax, [r10 + {idx * 8 + 8}]", f"unpack global {global_name}")
+                            self.emit(f"mov [{safe_global_label(global_name)}], rax")
                 elif isinstance(elt, (ast.Tuple, ast.List)):
                     self.emit("push r10")
                     self.emit(f"mov rax, [r10 + {idx * 8 + 8}]", "load inner container")
@@ -5431,6 +5743,9 @@ include 'functions.inc'
                     if len(expr.args) >= 2:
                         return self._infer_expr_type(expr.args[1])
                     return TYPE_INT
+                resolved_fn_id = self._resolve_function_name(fn_id)
+                if resolved_fn_id in self.module.classes:
+                    return InstanceType(class_name=resolved_fn_id)
                 if fn_id in self.module.classes:
                     return InstanceType(class_name=fn_id)
                 if getattr(self.current_func, "is_classmethod", False) and self.current_func and self.current_func.args:
@@ -5535,6 +5850,8 @@ include 'functions.inc'
                     alias_fn = getattr(self.current_func.local_vars[fn_id], "fn_alias", None)
                     if alias_fn and alias_fn in self.module.functions and self.module.functions[alias_fn].return_type != TYPE_VOID:
                         return self.module.functions[alias_fn].return_type
+                if resolved_fn_id in self.module.functions:
+                    return self.module.functions[resolved_fn_id].return_type
                 if fn_id in self.module.functions:
                     return self.module.functions[fn_id].return_type
             elif isinstance(expr.func, ast.Attribute):
@@ -5627,8 +5944,9 @@ include 'functions.inc'
                     return TYPE_STR
                 if attr in ("chain", "accumulate"):
                     return TYPE_LIST
-                if isinstance(expr.func.value, ast.Name) and expr.func.value.id in self.module.classes:
-                    c_name = expr.func.value.id
+                class_ref = self._class_reference_name(expr.func.value)
+                if class_ref:
+                    c_name = class_ref
                     m = self.resolve_class_method(c_name, attr)
                     if m and m in self.module.functions:
                         fn_sym = self.module.functions[m]
@@ -5877,20 +6195,40 @@ include 'functions.inc'
                                    else f"local variable '{expr.id}' referenced before assignment")
                         self._emit_implicit_exception("UnboundLocalError", message)
                     self.emit_raw(f"{bound}:")
-            elif (self.current_func and hasattr(self.current_func, "global_names") and expr.id in self.current_func.global_names) or (expr.id in self.module.global_vars):
-                self.emit(f"mov rax, [{safe_global_label(expr.id)}]", f"load global {expr.id}")
-            elif expr.id == "__file__" and getattr(expr, "_pyfasm_source_file", None):
-                self._emit_string_pointer("rax", expr._pyfasm_source_file)
-            elif expr.id in self.module.functions:
-                safe_fn = safe_asm_label(expr.id)
-                self.emit(f"lea rax, [{safe_fn}]", f"address of {expr.id}")
-            elif "pygame" in self.features and self._pygame_const_value(expr.id) is not None:
-                self.emit(f"mov rax, {self._pygame_const_value(expr.id)}", f"pygame constant {expr.id}")
-            elif expr.id in BUILTIN_EXCEPTIONS_AND_SYMBOLS or expr.id in getattr(self.module, "imports", []) or expr.id in getattr(self.module, "imported_modules", {}):
-                self.emit("xor eax, eax", f"builtin/module reference {expr.id}")
+                return
             else:
-                self._record_unresolved(expr.id, expr)
-                self.emit(f"lea rax, [{safe_asm_label(expr.id)}]", f"address of {expr.id}")
+                global_name = self._resolve_global_name(expr.id)
+                is_global = (
+                    (self.current_func
+                     and hasattr(self.current_func, "global_names")
+                     and expr.id in self.current_func.global_names)
+                    or global_name in self.module.global_vars
+                )
+                if is_global:
+                    self.emit(
+                        f"mov rax, [{safe_global_label(global_name)}]",
+                        f"load global {global_name}",
+                    )
+                    return
+            if expr.id == "__file__" and getattr(expr, "_pyfasm_source_file", None):
+                self._emit_string_pointer("rax", expr._pyfasm_source_file)
+            else:
+                # A function imported under a local alias may have a
+                # different assembler symbol in another module.  Looking up
+                # the raw spelling in ``module.functions`` is insufficient
+                # because the compatibility alias is global across the
+                # merged module and can be overwritten by a later module.
+                resolved_fn = self._resolve_function_name(expr.id)
+                if resolved_fn in self.module.functions:
+                    safe_fn = self._function_label(resolved_fn)
+                    self.emit(f"lea rax, [{safe_fn}]", f"address of {expr.id}")
+                elif "pygame" in self.features and self._pygame_const_value(expr.id) is not None:
+                    self.emit(f"mov rax, {self._pygame_const_value(expr.id)}", f"pygame constant {expr.id}")
+                elif expr.id in BUILTIN_EXCEPTIONS_AND_SYMBOLS or expr.id in getattr(self.module, "imports", []) or expr.id in getattr(self.module, "imported_modules", {}):
+                    self.emit("xor eax, eax", f"builtin/module reference {expr.id}")
+                else:
+                    self._record_unresolved(expr.id, expr)
+                    self.emit(f"lea rax, [{safe_asm_label(expr.id)}]", f"address of {expr.id}")
 
         elif isinstance(expr, ast.Attribute):
             if isinstance(self._infer_expr_type(expr.value), ExceptionType):
@@ -5965,6 +6303,68 @@ include 'functions.inc'
 
             if _is_module_or_class(expr.value):
                 val_handled = False
+                module_prefix = self._module_path_prefix(expr.value)
+                dotted_module_name = self._dotted_name(expr.value)
+                class_ref = self._class_reference_name(expr.value)
+                if class_ref:
+                    seen_class_refs: Set[str] = set()
+                    class_queue = [class_ref]
+                    while class_queue and not val_handled:
+                        current_class = class_queue.pop(0)
+                        if current_class in seen_class_refs:
+                            continue
+                        seen_class_refs.add(current_class)
+                        class_symbol = self.module.classes.get(current_class)
+                        if not class_symbol:
+                            continue
+                        if expr.attr in getattr(class_symbol, "class_attrs", {}):
+                            class_value = class_symbol.class_attrs[expr.attr]
+                            if isinstance(class_value, bool):
+                                self.emit(
+                                    f"mov rax, {1 if class_value else 0}",
+                                    f"load class attribute {current_class}.{expr.attr}",
+                                )
+                                val_handled = True
+                            elif isinstance(class_value, int):
+                                self.emit(
+                                    f"mov rax, {class_value}",
+                                    f"load class attribute {current_class}.{expr.attr}",
+                                )
+                                val_handled = True
+                            elif isinstance(class_value, str):
+                                self._emit_string_pointer("rax", class_value)
+                                val_handled = True
+                        if not val_handled:
+                            method_name = self.resolve_class_method(current_class, expr.attr)
+                            if method_name and method_name in self.module.functions:
+                                method_symbol = self.module.functions[method_name]
+                                if (
+                                    getattr(method_symbol, "is_staticmethod", False)
+                                    or getattr(method_symbol, "is_classmethod", False)
+                                ):
+                                    self.emit(
+                                        f"lea rax, [{self._function_label(method_name)}]",
+                                        f"address of {current_class}.{expr.attr}",
+                                    )
+                                    val_handled = True
+                        if not val_handled:
+                            class_queue.extend(getattr(class_symbol, "bases", ()))
+                if module_prefix:
+                    qualified_global = f"{module_prefix}_{expr.attr}"
+                    if qualified_global in self.module.global_vars:
+                        self.emit(
+                            f"mov rax, [{safe_global_label(qualified_global)}]",
+                            f"load module global {dotted_module_name}.{expr.attr}",
+                        )
+                        return
+                    qualified_function = f"{module_prefix}_{expr.attr}"
+                    if qualified_function in self.module.functions:
+                        self.emit(
+                            f"lea rax, [{self._function_label(qualified_function)}]",
+                            f"address of {dotted_module_name}.{expr.attr}",
+                        )
+                        return
+
                 mod_name = expr.value.id if isinstance(expr.value, ast.Name) else None
                 if mod_name:
                     cls_lookup = mod_name
@@ -9928,14 +10328,23 @@ include 'functions.inc'
 
         if not is_super_call:
             if isinstance(call.func, ast.Name):
-                func_name = call.func.id
+                func_name = self._resolve_function_name(call.func.id)
             elif isinstance(call.func, ast.Attribute):
                 attr_name = call.func.attr
-                if isinstance(call.func.value, ast.Call) and isinstance(call.func.value.func, ast.Name) and call.func.value.func.id == "__import__":
+                module_target = self._module_function_name(call.func.value, attr_name)
+                if module_target:
+                    func_name = module_target
+                    prefix = self._dotted_name(call.func.value) or ""
+                else:
+                    module_class = self._module_class_name(call.func.value, attr_name)
+                    if module_class:
+                        func_name = module_class
+                        prefix = self._dotted_name(call.func.value) or ""
+                if not func_name and isinstance(call.func.value, ast.Call) and isinstance(call.func.value.func, ast.Name) and call.func.value.func.id == "__import__":
                     if call.func.value.args and isinstance(call.func.value.args[0], ast.Constant) and isinstance(call.func.value.args[0].value, str):
                         prefix = call.func.value.args[0].value
                         func_name = f"{prefix}_{attr_name}"
-                elif isinstance(call.func.value, ast.Name):
+                elif not func_name and isinstance(call.func.value, ast.Name):
                     prefix = call.func.value.id
                     if prefix in ("self", "this"):
                         current_cls = getattr(self.current_func, "class_name", None)
@@ -12083,7 +12492,7 @@ include 'functions.inc'
                 is_bold = 1 if "bold" in wt_str else 0
                 is_italic = 1 if "italic" in sl_str else 0
                 if len(call.args) >= 3:
-                    arg2_txt = ast.unparse(call.args[2]).lower()
+                    arg2_txt = _ast_text(call.args[2]).lower()
                     if "bold" in arg2_txt or (isinstance(call.args[2], ast.Constant) and isinstance(call.args[2].value, int) and call.args[2].value >= 75):
                         is_bold = 1
                 if len(call.args) >= 4 and isinstance(call.args[3], ast.Constant) and bool(call.args[3].value):
@@ -12503,7 +12912,7 @@ include 'functions.inc'
                 and "gui" in self.features
                 and self.module.has_library("pyqt5", "pyqt6", "pyside6", "pyside2", "qt")
                 and not is_user_defined_call
-                and "thread" not in ast.unparse(call.func.value).lower()
+                and "thread" not in _ast_text(call.func.value).lower()
             ):
                 if call.args:
                     self._generate_expr(call.args[0])
@@ -14680,7 +15089,7 @@ include 'functions.inc'
             else:
                 if func_name not in self.module.functions:
                     self._record_unresolved(func_name, call)
-                callee_target = safe_asm_label(func_name)
+                callee_target = self._function_label(func_name)
             self.emit("sub rsp, 32", "shadow space for callee")
             self.emit(f"call {callee_target}")
             self.emit("add rsp, 32", "restore shadow space")

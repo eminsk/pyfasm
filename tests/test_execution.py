@@ -1,5 +1,6 @@
 from __future__ import annotations
 import os
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -304,6 +305,97 @@ def main() -> int:
     content = Path(bin_path).read_bytes()
     # Check Mach-O 64-bit magic: 0xFEEDFACF (little endian: \xcf\xfa\xed\xfe)
     assert content[:4] == b"\xcf\xfa\xed\xfe", "Missing Mach-O 64-bit header magic"
+    _, cputype, _, filetype, ncmds, sizeofcmds, _, _ = struct.unpack_from("<8I", content)
+    assert cputype == 0x01000007
+    assert filetype == 2
+    offset = 32
+    segments = {}
+    sections = {}
+    entrypoint = None
+    signature = None
+    has_build_version = False
+    for _ in range(ncmds):
+        cmd, cmdsize = struct.unpack_from("<II", content, offset)
+        if cmd == 0x19:
+            segname = content[offset + 8 : offset + 24].split(b"\x00", 1)[0].decode("ascii")
+            vmaddr, vmsize, fileoff, filesize, maxprot, initprot, nsects, _ = struct.unpack_from(
+                "<QQQQIIII", content, offset + 24
+            )
+            segments[segname] = {
+                "vmaddr": vmaddr,
+                "vmsize": vmsize,
+                "fileoff": fileoff,
+                "filesize": filesize,
+                "maxprot": maxprot,
+                "initprot": initprot,
+            }
+            sec_off = offset + 72
+            for _ in range(nsects):
+                sectname = content[sec_off : sec_off + 16].split(b"\x00", 1)[0].decode("ascii")
+                addr, size, sect_fileoff = struct.unpack_from("<QQI", content, sec_off + 32)
+                sections[(segname, sectname)] = {
+                    "addr": addr,
+                    "size": size,
+                    "offset": sect_fileoff,
+                }
+                sec_off += 80
+        elif cmd == 0x32:
+            has_build_version = True
+        elif cmd == 0x5:
+            entrypoint = struct.unpack_from("<Q", content, offset + 144)[0]
+        elif cmd == 0x1D:
+            signature = struct.unpack_from("<II", content, offset + 8)
+        offset += cmdsize
+    assert offset == 32 + sizeofcmds
+    assert has_build_version
+    assert segments["__PAGEZERO"] == {
+        "vmaddr": 0,
+        "vmsize": 0x400000,
+        "fileoff": 0,
+        "filesize": 0,
+        "maxprot": 0,
+        "initprot": 0,
+    }
+    text_seg = segments["__TEXT"]
+    data_seg = segments["__DATA"]
+    linkedit_seg = segments["__LINKEDIT"]
+    assert text_seg["vmaddr"] == 0x400000 and text_seg["fileoff"] == 0
+    assert (text_seg["maxprot"], text_seg["initprot"]) == (5, 5)
+    assert data_seg["vmaddr"] == text_seg["vmaddr"] + text_seg["vmsize"]
+    assert (data_seg["maxprot"], data_seg["initprot"]) == (3, 3)
+    assert (linkedit_seg["maxprot"], linkedit_seg["initprot"]) == (1, 1)
+    for seg in (text_seg, data_seg):
+        assert seg["vmsize"] % 0x4000 == 0
+        assert seg["filesize"] % 0x4000 == 0
+    assert linkedit_seg["vmaddr"] % 0x4000 == 0
+    assert linkedit_seg["fileoff"] % 0x4000 == 0
+    assert linkedit_seg["vmsize"] >= linkedit_seg["filesize"] > 0
+    assert linkedit_seg["fileoff"] + linkedit_seg["filesize"] == len(content)
+
+    text_sect = sections[("__TEXT", "__text")]
+    assert entrypoint is not None
+    assert text_sect["addr"] <= entrypoint < text_sect["addr"] + text_sect["size"]
+
+    if sys.platform == "darwin":
+        assert signature is not None
+        dataoff, datasize = signature
+        assert datasize > 0
+        assert dataoff >= linkedit_seg["fileoff"]
+        assert dataoff + datasize == len(content)
+        verify = subprocess.run(
+            ["codesign", "--verify", "--strict", str(bin_path)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert verify.returncode == 0, verify.stderr
+        run = subprocess.run([str(bin_path)], capture_output=True, text=True, timeout=15)
+        assert run.returncode == 0, run.stderr
+        assert "Hello from Apple macOS Mach-O!" in run.stdout
+    else:
+        assert signature is None
+        assert text_sect["offset"] >= 32 + sizeofcmds + 16
+        assert content[32 + sizeofcmds : 32 + sizeofcmds + 16] == b"\x00" * 16
 
 
 def test_end_to_end_multimodule_single_file_compilation(tmp_path: Path):

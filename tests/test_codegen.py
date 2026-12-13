@@ -47,8 +47,23 @@ def main() -> int:
     asm = compiler.compile_source_to_asm(source, target="macos")
 
     assert "format binary as 'macho'" in asm
+    assert "org 0x400000" in asm
     assert "MH_MAGIC_64" in asm or "0xFEEDFACF" in asm
+    assert "__PAGEZERO" in asm
+    assert "__TEXT" in asm
+    assert "__DATA" in asm
+    assert "__LINKEDIT" in asm
     assert "LC_SEGMENT_64" in asm or "0x19" in asm
+    assert "LC_BUILD_VERSION" in asm or "0x32" in asm
+    assert "LC_UNIXTHREAD" in asm
+    assert "LC_MAIN" not in asm
+    assert "0x00000001" in asm
+    assert "_pyfasm_data_start" in asm
+    assert "_pyfasm_linkedit_start" in asm
+    assert "_pyfasm_file_end" in asm
+    assert asm.index("_pyfasm_entry_point:") < asm.index("_pyfasm_data_start:")
+    assert asm.index("_pyfasm_data_start:") < asm.index("_pyfasm_linkedit_start:")
+    assert asm.index("_pyfasm_linkedit_start:") < asm.index("_pyfasm_file_end:")
     assert "syscall" in asm
     assert "main:" in asm
 

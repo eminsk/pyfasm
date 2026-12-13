@@ -1,7 +1,7 @@
 """
-Tests for Native Tkinter and Canvas FASM Codegen & Assembly.
-Verifies that pure Python Tkinter code compiles directly into native Win32/GDI
-assembly and PE64 machine code without Python VM, Tcl/Tk DLLs, or external interpreters.
+Tests for the selected native Tkinter and Canvas FASM adapters.
+Verifies the checked native Win32/GDI subset; this does not establish support
+for all Tkinter semantics or third-party runtime packaging.
 """
 import sys
 import ast

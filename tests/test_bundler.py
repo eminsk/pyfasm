@@ -45,6 +45,8 @@ def test_generate_launcher_asm_win64():
     assert "format PE64 console 5.0" in asm
     assert "TestApp" in asm
     assert "run.bat" in asm
+    assert "GetShortPathNameW" in asm
+    assert "sz_short_exe" in asm
 
 
 def test_generate_launcher_asm_win64_gui():
@@ -87,7 +89,19 @@ def test_generate_launcher_asm_macos():
         onefile=True,
     )
     assert "MH_MAGIC_64" in asm
+    assert "org 0x400000" in asm
+    assert "__PAGEZERO" in asm
+    assert "__TEXT" in asm
+    assert "__DATA" in asm
+    assert "__LINKEDIT" in asm
+    assert "LC_BUILD_VERSION" in asm
     assert "TestMacApp" in asm
+    assert "executable_path=" in asm
+    assert '[ -f "$APP_DIR/run.sh" ]' in asm
+    assert "LC_UNIXTHREAD" in asm
+    assert "0x00000001" in asm
+    assert "LC_MAIN" not in asm
+    assert asm.index("start:") < asm.index("data_start:") < asm.index("linkedit_start:") < asm.index("file_end:")
 
 
 def test_bundle_minimal_project(tmp_path):
@@ -137,6 +151,86 @@ def test_bundle_cross_platform_win64(tmp_path):
     assert success is True, f"Cross-compilation for win64 failed:\n{log}"
     assert Path(out_path).exists()
     assert Path(out_path).stat().st_size > 0
+
+
+def test_bundle_cross_platform_macos(tmp_path):
+    import struct
+
+    proj_dir = tmp_path / "my_cross_mac_app"
+    proj_dir.mkdir()
+    main_file = proj_dir / "main.py"
+    main_file.write_text("print('Bundler Cross macOS Success!')\n", encoding="utf-8")
+
+    bundler = ProjectBundler()
+    out_macho = tmp_path / "my_cross_mac_app.macho"
+    success, out_path, log = bundler.bundle(
+        project_dir=str(proj_dir),
+        entry_script=str(main_file),
+        output_exe=str(out_macho),
+        is_gui=False,
+        target="macos",
+        onefile=True,
+    )
+    assert success is True, f"Cross-compilation for macos failed:\n{log}"
+    content = Path(out_path).read_bytes()
+    magic, cputype, _, filetype, ncmds, sizeofcmds, _, _ = struct.unpack_from("<8I", content)
+    assert (magic, cputype, filetype) == (0xFEEDFACF, 0x01000007, 2)
+
+    segments = {}
+    sections = {}
+    entrypoint = None
+    signature = None
+    has_build_version = False
+    offset = 32
+    for _ in range(ncmds):
+        cmd, cmdsize = struct.unpack_from("<II", content, offset)
+        if cmd == 0x19:
+            segname = content[offset + 8 : offset + 24].split(b"\x00", 1)[0].decode("ascii")
+            vmaddr, vmsize, fileoff, filesize, maxprot, initprot, nsects, _ = struct.unpack_from(
+                "<QQQQIIII", content, offset + 24
+            )
+            segments[segname] = (vmaddr, vmsize, fileoff, filesize, maxprot, initprot)
+            sec_off = offset + 72
+            for _ in range(nsects):
+                sectname = content[sec_off : sec_off + 16].split(b"\x00", 1)[0].decode("ascii")
+                addr, size, sect_fileoff = struct.unpack_from("<QQI", content, sec_off + 32)
+                sections[(segname, sectname)] = (addr, size, sect_fileoff)
+                sec_off += 80
+        elif cmd == 0x32:
+            has_build_version = True
+        elif cmd == 0x5:
+            entrypoint = struct.unpack_from("<Q", content, offset + 144)[0]
+        elif cmd == 0x1D:
+            signature = struct.unpack_from("<II", content, offset + 8)
+        offset += cmdsize
+
+    assert offset == 32 + sizeofcmds
+    assert has_build_version
+    assert segments["__PAGEZERO"] == (0, 0x400000, 0, 0, 0, 0)
+    assert segments["__TEXT"][4:6] == (5, 5)
+    assert segments["__DATA"][4:6] == (3, 3)
+    assert segments["__LINKEDIT"][4:6] == (1, 1)
+    assert sections[("__TEXT", "__text")][0] <= entrypoint < (
+        sections[("__TEXT", "__text")][0] + sections[("__TEXT", "__text")][1]
+    )
+
+    with zipfile.ZipFile(str(out_path), "r") as zf:
+        assert "run.sh" in zf.namelist()
+        assert "main.py" in zf.namelist()
+
+    if sys.platform == "darwin":
+        assert signature is not None and signature[1] > 0
+        home_dir = tmp_path / "isolated_home"
+        home_dir.mkdir()
+        res = subprocess.run(
+            [str(out_path)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env={**os.environ, "HOME": str(home_dir)},
+        )
+        assert res.returncode == 0, f"stderr={res.stderr!r} stdout={res.stdout!r}"
+        assert "Bundler Cross macOS Success!" in res.stdout
 
 
 def test_bundle_runner_portability(tmp_path):
@@ -216,15 +310,116 @@ def test_launcher_preserves_standard_streams_and_exit_status(tmp_path, onefile):
     project = tmp_path / "project with spaces"
     project.mkdir()
     (project / "main.py").write_text(
-        "import sys\nprint('stdout marker')\nprint('stderr marker', file=sys.stderr)\nraise SystemExit(7)\n",
+        "import os\n"
+        "import sys\n"
+        "print('stdout marker')\n"
+        "print('env marker', os.environ.get('PYFASM_LAUNCHER_TEST', ''))\n"
+        "print('stderr marker', file=sys.stderr)\n"
+        "raise SystemExit(7)\n",
         encoding="utf-8",
     )
     ok, output, log = ProjectBundler().bundle(str(project), is_gui=False, onefile=onefile)
     assert ok, log
-    result = subprocess.run([output], capture_output=True, text=True, timeout=30)
+    environment = os.environ.copy()
+    environment["PYFASM_LAUNCHER_TEST"] = "preserved"
+    result = subprocess.run(
+        [output],
+        capture_output=True,
+        text=True,
+        env=environment,
+        timeout=30,
+    )
     assert result.returncode == 7, result.stderr
-    assert result.stdout.strip() == "stdout marker"
+    assert result.stdout.splitlines() == ["stdout marker", "env marker preserved"]
     assert result.stderr.strip() == "stderr marker"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Runs the Windows launcher and host Python")
+def test_onefile_launcher_keeps_shell_metacharacters_as_argv(tmp_path):
+    project = tmp_path / "onefile argument project"
+    project.mkdir()
+    (project / "main.py").write_text(
+        "import sys\n"
+        "print(repr(sys.argv[1:]))\n",
+        encoding="utf-8",
+    )
+    ok, output, log = ProjectBundler().bundle(
+        str(project),
+        is_gui=False,
+        onefile=True,
+    )
+    assert ok, log
+
+    arguments = [
+        "two words",
+        'quote"value',
+        "& echo PYFASM_INJECTION",
+        "| echo PIPE_INJECTION",
+        "> injected-by-argv.txt",
+        "%PATH%",
+        "a^b",
+        "(group);!",
+        "trailing\\",
+    ]
+    result = subprocess.run(
+        [output, *arguments],
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == repr(arguments)
+    assert result.stdout.count("\n") == 1
+    assert not (tmp_path / "injected-by-argv.txt").exists()
+    assert result.stderr == ""
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Runs the Windows launcher and host Python")
+def test_directory_launcher_preserves_argv_cwd_environment_and_exit_status(tmp_path):
+    project = tmp_path / "project with spaces"
+    project.mkdir()
+    (project / "main.py").write_text(
+        "import os\n"
+        "import sys\n"
+        "print('argv=' + repr(sys.argv[1:]))\n"
+        "print('cwd=' + os.getcwd())\n"
+        "print('marker=' + os.environ.get('PYFASM_LAUNCHER_TEST', ''))\n"
+        "raise SystemExit(9)\n",
+        encoding="utf-8",
+    )
+    ok, output, log = ProjectBundler().bundle(
+        str(project),
+        is_gui=False,
+        onefile=False,
+    )
+    assert ok, log
+
+    environment = os.environ.copy()
+    environment["PYFASM_LAUNCHER_TEST"] = "preserved"
+    arguments = [
+        "two words",
+        'quote"value',
+        "& echo DIRECTORY_INJECTION",
+        "| echo DIRECTORY_PIPE",
+        "> directory-injected.txt",
+        "%PATH%",
+        "a^b",
+    ]
+    result = subprocess.run(
+        [output, *arguments],
+        capture_output=True,
+        text=True,
+        env=environment,
+        timeout=30,
+    )
+    assert result.returncode == 9, result.stderr
+    lines = result.stdout.splitlines()
+    assert lines[0] == "argv=" + repr(arguments)
+    assert Path(lines[1].split("=", 1)[1]).resolve() == project.resolve()
+    assert lines[2] == "marker=preserved"
+    assert not (tmp_path / "directory-injected.txt").exists()
+    assert result.stderr == ""
 
 
 def test_bundle_preserves_resources_and_selected_environment(tmp_path):

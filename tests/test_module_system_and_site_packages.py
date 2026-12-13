@@ -4,6 +4,7 @@ and pure-Python package discovery from virtual environments.
 """
 import subprocess
 import tempfile
+import sys
 from pathlib import Path
 import pytest
 from pyfasm.compiler import PyFasmCompiler
@@ -65,6 +66,227 @@ def test_topological_module_init_order(tmp_path: Path):
     assert proc.returncode == 0
     # C_LIST sum = 15; + INIT_STEP_C (10) = 25; * B_FACTOR (2) = 50
     assert "COMPUTED: 50" in proc.stdout
+
+
+def test_circular_import_initializes_each_module_once(tmp_path: Path):
+    """A cycle must observe guarded partial initialization, not recurse forever."""
+    (tmp_path / "a.py").write_text(
+        "import b\n"
+        "print('a-init')\n"
+        "A = 1\n"
+        "def get():\n"
+        "    return A + b.B\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "b.py").write_text(
+        "import a\n"
+        "print('b-init')\n"
+        "B = 2\n",
+        encoding="utf-8",
+    )
+    entry = tmp_path / "main.py"
+    entry.write_text(
+        "import a\n"
+        "print(a.get())\n",
+        encoding="utf-8",
+    )
+
+    expected = subprocess.run(
+        [sys.executable, str(entry)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=10,
+    )
+    ok, binary, log = PyFasmCompiler().compile_file(
+        str(entry),
+        strict=True,
+    )
+    assert ok, log
+    actual = subprocess.run(
+        [binary],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert actual.returncode == expected.returncode
+    assert actual.stdout == expected.stdout
+    assert actual.stderr == expected.stderr == ""
+
+
+def test_same_class_name_in_two_modules_keeps_qualified_identity(tmp_path: Path):
+    """Imported classes with one short name must not share methods or labels."""
+    (tmp_path / "a.py").write_text(
+        "class Box:\n"
+        "    def __init__(self, value: int):\n"
+        "        self.value = value\n"
+        "    def result(self) -> int:\n"
+        "        return self.value + 1\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "b.py").write_text(
+        "class Box:\n"
+        "    def __init__(self, value: int):\n"
+        "        self.value = value\n"
+        "    def result(self) -> int:\n"
+        "        return self.value + 10\n",
+        encoding="utf-8",
+    )
+    entry = tmp_path / "main.py"
+    entry.write_text(
+        "from a import Box as A\n"
+        "from b import Box as B\n"
+        "print(A(1).result(), B(2).result())\n",
+        encoding="utf-8",
+    )
+
+    expected = subprocess.run(
+        [sys.executable, str(entry)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=10,
+    )
+    ok, binary, log = PyFasmCompiler().compile_file(
+        str(entry),
+        strict=True,
+    )
+    assert ok, log
+    actual = subprocess.run(
+        [binary],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert actual.returncode == expected.returncode
+    assert actual.stdout == expected.stdout
+    assert actual.stderr == expected.stderr == ""
+
+
+def test_module_qualified_class_methods_do_not_use_short_name_fallback(tmp_path: Path):
+    """Static methods and class attributes keep the selected module identity."""
+    (tmp_path / "a.py").write_text(
+        "class Box:\n"
+        "    marker = 1\n"
+        "    @staticmethod\n"
+        "    def result() -> int:\n"
+        "        return 10\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "b.py").write_text(
+        "class Box:\n"
+        "    marker = 2\n"
+        "    @staticmethod\n"
+        "    def result() -> int:\n"
+        "        return 20\n",
+        encoding="utf-8",
+    )
+    entry = tmp_path / "main.py"
+    entry.write_text(
+        "import a, b\n"
+        "print(a.Box.marker, b.Box.marker, a.Box.result(), b.Box.result())\n",
+        encoding="utf-8",
+    )
+
+    expected = subprocess.run(
+        [sys.executable, str(entry)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=10,
+    )
+    ok, binary, log = PyFasmCompiler().compile_file(
+        str(entry),
+        strict=True,
+    )
+    assert ok, log
+    actual = subprocess.run(
+        [binary],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert actual.returncode == expected.returncode
+    assert actual.stdout == expected.stdout
+    assert actual.stderr == expected.stderr == ""
+
+
+def test_entry_class_rebind_wins_over_imported_short_name(tmp_path: Path):
+    """A later entry-module class definition must rebind the imported name."""
+    (tmp_path / "a.py").write_text(
+        "class Box:\n"
+        "    def __init__(self, value: int):\n"
+        "        self.value = value\n"
+        "    def result(self) -> int:\n"
+        "        return self.value + 100\n",
+        encoding="utf-8",
+    )
+    entry = tmp_path / "main.py"
+    entry.write_text(
+        "from a import Box\n"
+        "class Box:\n"
+        "    def __init__(self, value: int):\n"
+        "        self.value = value\n"
+        "    def result(self) -> int:\n"
+        "        return self.value + 1\n"
+        "print(Box(2).result())\n",
+        encoding="utf-8",
+    )
+
+    expected = subprocess.run(
+        [sys.executable, str(entry)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=10,
+    )
+    ok, binary, log = PyFasmCompiler().compile_file(
+        str(entry),
+        strict=True,
+    )
+    assert ok, log
+    actual = subprocess.run(
+        [binary],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert actual.returncode == expected.returncode
+    assert actual.stdout == expected.stdout
+    assert actual.stderr == expected.stderr == ""
+
+
+def test_conflicting_conditional_import_alias_is_diagnosed(tmp_path: Path):
+    """Do not silently compile a runtime-varying import binding as last-wins."""
+    (tmp_path / "a.py").write_text(
+        "def value() -> int:\n"
+        "    return 11\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "b.py").write_text(
+        "def value() -> int:\n"
+        "    return 22\n",
+        encoding="utf-8",
+    )
+    entry = tmp_path / "main.py"
+    entry.write_text(
+        "def run(which: int) -> int:\n"
+        "    if which:\n"
+        "        from a import value as selected\n"
+        "    else:\n"
+        "        from b import value as selected\n"
+        "    return selected()\n"
+        "print(run(1))\n",
+        encoding="utf-8",
+    )
+
+    ok, _binary, log = PyFasmCompiler().compile_file(
+        str(entry),
+        strict=True,
+    )
+    assert not ok
+    assert "E3003" in log
+    assert "multiple runtime targets" in log
 
 
 def test_site_packages_pure_python_discovery(tmp_path: Path):

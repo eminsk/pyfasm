@@ -137,4 +137,59 @@ def test_invalid_indirect_call_is_catchable(tmp_path):
     except:
         print("caught invalid callable")
     return 0
-''')
+    ''')
+
+
+def test_imported_function_values_keep_their_module_identity(tmp_path):
+    """Two imported ``f`` symbols must remain distinct when passed as values."""
+    files = {
+        "main.py": (
+            "import a, c\n"
+            "print(a.g(), c.g())\n"
+        ),
+        "a.py": (
+            "from b import f as x\n"
+            "def apply(fn):\n"
+            "    return fn()\n"
+            "def g():\n"
+            "    return apply(x)\n"
+        ),
+        "b.py": (
+            "def f():\n"
+            "    return 11\n"
+        ),
+        "c.py": (
+            "from d import f as x\n"
+            "def apply(fn):\n"
+            "    return fn()\n"
+            "def g():\n"
+            "    return apply(x)\n"
+        ),
+        "d.py": (
+            "def f():\n"
+            "    return 22\n"
+        ),
+    }
+    for relative, source in files.items():
+        (tmp_path / relative).write_text(source, encoding="utf-8")
+
+    expected = subprocess.run(
+        [sys.executable, str(tmp_path / "main.py")],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    ok, binary, log = PyFasmCompiler().compile_file(
+        str(tmp_path / "main.py"),
+        strict=True,
+    )
+    assert ok, log
+    actual = subprocess.run(
+        [binary],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert actual.returncode == expected.returncode
+    assert actual.stdout == expected.stdout
+    assert actual.stderr == expected.stderr == ""

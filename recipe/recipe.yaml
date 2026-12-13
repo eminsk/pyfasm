@@ -1,6 +1,6 @@
 context:
   name: pyfasm64
-  version: "2.5.0"
+  version: "2.6.0"
 
 package:
   name: ${{ name }}
@@ -44,12 +44,11 @@ about:
   documentation: https://github.com/eminsk/pyfasm#readme
   license: MIT
   license_file: LICENSE
-  summary: Universal Native No-GIL (3.13t-3.16t) & PyPy (3.8-3.12) to pure x86_64 FASM compiler & bundler for Windows, Linux, macOS, and DLL
+  summary: Python-to-x86-64 FASM compiler and project bundler for a checked native subset
   description: |
-    PyFASM64 is a high-performance cross-platform native compiler that translates Python
-    code directly into pure x86_64 Flat Assembler (FASM) machine code with zero runtime
-    overhead, no virtual machine, and complete elimination of the Global Interpreter Lock (Zero-GIL).
-    Provides 100% backward compatibility with pyfasm.
+    PyFASM64 compiles a documented subset of Python source into x86-64 Flat Assembler
+    (FASM) binaries and bundles multi-module projects. Native compilation and the
+    Windows CPython runtime-bundle mode have separate compatibility boundaries.
 
 extra:
   recipe-maintainers:

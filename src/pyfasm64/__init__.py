@@ -1,5 +1,5 @@
 """
-PyFASM64: Free-Threaded (No-GIL) Python to Pure FASM x64 Native Compiler & Bundler.
+PyFASM64: Python-to-FASM x64 compiler and bundler for a checked native subset.
 """
 from pyfasm import (
     __version__,

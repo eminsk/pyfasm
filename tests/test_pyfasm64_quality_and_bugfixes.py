@@ -155,7 +155,8 @@ def test_bundler_dir_mode_subdir_entry_and_exporter_sh(tmp_path: Path):
         names = set(zf.namelist())
         assert "nested_proj.asm" not in names
         assert "sub/app.py" in names
-        assert 'sub\\app.py' in zf.read("run.bat").decode("utf-8")
+        assert "_pyfasm_bootstrap.py" in names
+        assert "sub/app.py" in zf.read("_pyfasm_bootstrap.py").decode("utf-8")
         assert "sub/app.py" in zf.read("run.sh").decode("utf-8")
 
     exp_dir = tmp_path / "exported"

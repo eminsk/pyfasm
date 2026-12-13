@@ -7,13 +7,14 @@ Standards-Version: 4.6.2
 Homepage: https://eminsk.github.io/#pyfasm
 
 Package: python3-pyfasm64
-Architecture: all
+Architecture: amd64
 Depends: ${misc:Depends}, ${python3:Depends}
 Provides: python3-pyfasm (= ${binary:Version})
 Replaces: python3-pyfasm (<< 0.1.1)
 Conflicts: python3-pyfasm (<< 0.1.1)
-Description: Universal No-GIL & PyPy to pure FASM x64 native compiler
- PyFASM64 is a native cross-platform compiler translating Python (3.8-3.16,
- No-GIL 3.13t-3.16t, PyPy 3.8-3.12) directly to pure x86_64 Flat Assembler
- with true hardware multithreading for Linux ELF, Apple macOS, Windows PE64,
- DLL and bare-metal flat binaries. Fully backward compatible with legacy pyfasm.
+Description: Python-to-x86-64 FASM compiler and project bundler
+ PyFASM64 compiles a documented, checked subset of Python into x86-64 Flat
+ Assembler (FASM) binaries and bundles multi-module projects. Native target
+ formats include Windows PE64, Linux ELF64 and Intel macOS Mach-O. The
+ optional Windows runtime bundle embeds CPython rather than translating
+ third-party packages.

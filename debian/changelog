@@ -1,3 +1,11 @@
+python3-pyfasm64 (2.6.0-1) stable; urgency=medium
+
+  * Add qualified multi-module project imports, aliases, package initializers and cycle guards.
+  * Harden launcher argument propagation, including Windows onefile shell-metacharacter handling.
+  * Narrow public compatibility claims and add Conda Linux/Intel-macOS native target gates.
+
+ -- eminsk <M_N_N@tut.by>  Sun, 13 Dec 2026 18:00:00 +0000
+
 python3-pyfasm64 (2.5.0-1) stable; urgency=medium
 
   * Preserve native exception objects, scalar arguments and active exception context.

@@ -2,3 +2,14 @@
 export PYBUILD_NAME=pyfasm64
 %:
 	dh $@ --with python3 --buildsystem=pybuild
+
+# The FASM SDK binaries are prebuilt files (the x64 ELF builds have no section
+# table) and are shipped as-is.  Do not pass them to dh_strip; all other
+# package files remain subject to the normal Debian stripping rules.
+override_dh_strip:
+	dh_strip \
+		--exclude=FASM.EXE \
+		--exclude=fasmg.exe \
+		--exclude=fasm.x64 \
+		--exclude=fasmg.x64 \
+		--exclude=fasm.darwin

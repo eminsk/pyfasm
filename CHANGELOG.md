@@ -5,7 +5,40 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
+Entries before `2.6.0` are historical notes and may use broader terminology
+than the current compatibility contract. The current README, language
+reference, metadata and release workflow are authoritative for supported
+behavior.
+
 ## [Unreleased]
+
+## [2.6.0] - 2026-12-13
+
+### Added
+- Add source-order, alias, package, relative-import and cycle regression
+  coverage that compares generated native project output with CPython.
+- Add required Conda package smoke jobs for Linux x86_64 ELF execution and
+  Intel macOS x86_64 Mach-O execution. Keep CPython 3.8/3.12,
+  free-threaded and PyPy hosts in a separately dispatched experimental
+  workflow.
+
+### Fixed
+- Resolve imported modules, classes, functions, globals and class/static
+  methods by their defining module instead of a colliding short name.
+- Diagnose conflicting conditional import aliases with `E3003`.
+- Preserve inherited command-line arguments in POSIX launchers with bounded
+  argv storage.
+- Remove raw user argv from the Windows onefile `cmd.exe` command source.
+  The payload bootstrap now decodes `_PYFASM_COMMAND_LINE` with
+  `CommandLineToArgvW`, so shell metacharacters remain argument data.
+- Fix classmethod return-type inference so annotated scalar results are not
+  formatted as instances of the receiver class.
+
+### Scope
+- Release documentation and package metadata describe a checked native
+  subset, not universal Python, No-GIL, PyPy or Apple ARM64 support.
+- Linux/macOS target execution and wheel/Conda artifact qualification remain
+  release gates until the corresponding CI runs are green.
 
 ## [2.5.0] - 2026-12-12
 
@@ -142,10 +175,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ### Added
 - **Major Milestone: Next-Generation Native Python Architecture**:
-  - Full authentic AST compilation pipeline with complete removal of legacy template hacks and canvas substitutions.
-  - Complete support for Python 3.14 and 3.15 language features: PEP 695 `type` aliases, generic functions/classes (`def f[T]()`, `class Box[T]`), native `math.sumprod`, `itertools.batched`, and zero-overhead `os.cpu_count()`.
+  - Expanded AST compilation pipeline for the checked native subset, removing legacy template paths from the covered code paths.
+  - Selected support for Python 3.12+ language/library features: PEP 695 `type` aliases, generic functions/classes (`def f[T]()`, `class Box[T]`), native `math.sumprod`, `itertools.batched`, and `os.cpu_count()`.
   - Dynamic host Python version auto-detection (`sys.version`, `sys.version_info`, `sys.platform`, `sys._is_gil_enabled`) and compile-time version branch folding.
-  - Universal framework parity: CustomTkinter, Tkinter, PyQt5/6, Flet, Pygame 2D, and FastAPI Winsock2 HTTP REST.
+  - Initial API-specific adapters for CustomTkinter, Tkinter, PyQt5/6, Flet, Pygame 2D, and FastAPI Winsock2 HTTP REST; these were not whole-framework compatibility claims.
   - Beautiful terminal documentation renderer (`pyfasm docs` / `pyfasm docs --ru`) with auto-aligned box-drawing tables and framed code blocks.
   - Enhanced CLI options: `--gui` / `-w`, `--console` / `-c`, `--python-version` / `--py-ver`, `--optimize` / `-O`, `--verbose` / `-v`.
   - Modernized showcase suite: 11 comprehensive standalone examples.
@@ -161,9 +194,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - **Python 3.14 and 3.15 Language Features**:
   - Support for PEP 695 `type` statement type aliases (`type Vector = list[int]`).
   - Generic type parameters in function definitions (`def f[T](x: T) -> T:`) and class definitions (`class Box[T]:`).
-  - Native x86-64 SIMD/scalar implementation of `math.sumprod(p, q)` for high-performance vectorized dot products.
+  - Native x86-64 SIMD/scalar implementation of the tested `math.sumprod(p, q)` forms.
   - Native x86-64 batch chunking with `itertools.batched(iterable, n)`.
-  - Zero-overhead `os.cpu_count()` via direct Windows PEB `gs:[0x60] + 0xB8` query with scalar fallback.
+  - Native `os.cpu_count()` path via direct Windows PEB `gs:[0x60] + 0xB8` query with scalar fallback.
   - Compile-time constant folding for `sys.version_info` comparison checks (e.g. `sys.version_info >= (3, 14)`), optimizing out unsupported version branches automatically at compile time.
 - **Dynamic Python Version Detection**:
   - The compiler now automatically discovers the exact host Python version (major, minor, micro) and targets it dynamically (`sys.version`, `sys.version_info`, `sys.hexversion`, `sys.platform`, `sys.byteorder`, `sys.maxsize`, `sys.argv`).

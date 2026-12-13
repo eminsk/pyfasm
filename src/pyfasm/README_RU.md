@@ -1,4 +1,4 @@
-# PyFASM64: Универсальный нативный компилятор Python в чистый машинный код FASM x86_64
+# PyFASM64: Компилятор Python в FASM x86_64 (проверяемое подмножество)
 
 Для оригинальных установленных GUI и научных библиотек на Windows x64:
 `pyfasm64 bundle ПРОЕКТ --include-runtime --python ПУТЬ_К_PYTHON`.
@@ -14,20 +14,23 @@
 [![PyPI - Downloads](https://img.shields.io/pypi/dm/pyfasm64?style=flat&logo=pypi&logoColor=white)](https://pypi.org/project/pyfasm64/)
 [![PyPI - Python Version](https://img.shields.io/pypi/pyversions/pyfasm64?style=flat&logo=python&logoColor=white)](https://pypi.org/project/pyfasm64/)
 [![CI](https://github.com/eminsk/pyfasm/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/eminsk/pyfasm/actions/workflows/ci.yml)
-[![Conda-Forge](https://img.shields.io/conda/vn/conda-forge/pyfasm64.svg?style=flat&logo=condaforge)](https://anaconda.org/conda-forge/pyfasm64)
+[![Conda package](https://img.shields.io/conda/vn/m_n_nik/pyfasm64.svg?style=flat&logo=condaforge)](https://anaconda.org/m_n_nik/pyfasm64)
 [![Debian Package](https://img.shields.io/github/v/release/eminsk/pyfasm?include_prereleases&label=Debian%20.deb&logo=debian)](https://github.com/eminsk/pyfasm/releases)
-[![Python: 3.8 - 3.16](https://img.shields.io/badge/Python-3.8%20--%203.16-blue.svg?style=flat)](https://python.org)
-[![No-GIL: 3.13t - 3.16t](https://img.shields.io/badge/No--GIL-3.13t%20--%203.16t-success.svg?style=flat)](https://peps.python.org/pep-0703/)
-[![Targets: Windows | Linux | macOS | DLL](https://img.shields.io/badge/Targets-Windows%20%7C%20Linux%20%7C%20macOS%20%7C%20DLL-purple.svg?style=flat)]()
+[![Область проверки: CPython 3.12 / 3.15](https://img.shields.io/badge/Область--проверки-CPython%203.12%20%2F%203.15-blue.svg?style=flat)](https://python.org)
+[![Targets: Windows | Linux | macOS x86_64](https://img.shields.io/badge/Targets-Windows%20%7C%20Linux%20%7C%20macOS%20x86__64-purple.svg?style=flat)]()
 [![Backend: Flat Assembler x64](https://img.shields.io/badge/Backend-FASM%20x64%20v1.73.36-red.svg?style=flat)](https://flatassembler.net)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat)](https://github.com/eminsk/pyfasm/blob/main/LICENSE)
 
 ---
 
-**PyFASM64** (пакет: `pyfasm64`, алиас: `pyfasm`) — высокопроизводительный кроссплатформенный компилятор, транслирующий код Python напрямую в чистый машинный код **x86_64 Flat Assembler (FASM)**. Компилятор создаёт сверхкомпактные автономные исполняемые файлы и библиотеки с **нулевым оверхедом рантайма**, **без виртуальной машины Python** и с **полным устранением Global Interpreter Lock (Zero-GIL)**.
+**PyFASM64** (пакет: `pyfasm64`, алиас: `pyfasm`) — нативный компилятор
+проверяемого подмножества Python. Он генерирует код **x86_64 Flat Assembler
+(FASM)** и умеет собирать многофайловые проекты. Нативная компиляция отделена
+от дополнительного режима Windows CPython runtime bundle; неподдержанные
+конструкции получают диагностику и не подменяются тихим fallback.
 
 ```
-Исходный код Python (3.8 – 3.16t)
+Исходный код Python (проверяемое подмножество)
         │
         ▼ (Синтаксический анализ AST и вывод типов)
 Семантическое промежуточное представление
@@ -36,28 +39,28 @@
 Чистый x86_64 ассемблер FASM (без libc и без VM)
         │
         ▼ (Встроенный ассемблер FASM Modern SDK)
-Автономный нативный бинарник (.exe / .elf / .macho / .dll) [~2.5 КБ]
+Автономный нативный бинарник (.exe / .elf / .macho / .dll)
 ```
 
 ---
 
-## Главные новшества в v2.0.0 (Мажорный релиз следующего поколения)
+## Выбранные возможности нативного backend
 
 * **Архитектура следующего поколения**:
-  * 100% аутентичная компиляция напрямую из AST в машинный код x86_64; все старые шаблоны навсегда устранены.
-* **Поддержка возможностей Python 3.14 и 3.15**:
+   * Компиляция поддерживаемого подмножества напрямую из AST в x86_64 с диагностикой ошибок.
+* **Учет версии Python**:
   * Псевдонимы типов PEP 695 (`type Vector = list[int]`) и обобщенные функции/классы (`def f[T](x: T):`, `class Box[T]:`).
-  * Высокоскоростное SIMD/скалярное скалярное произведение `math.sumprod(p, q)`, пакетирование `itertools.batched(seq, n)` и определение ядер `os.cpu_count()`.
+   * Выбранные native paths для `math.sumprod(p, q)`, `itertools.batched(seq, n)`
+     и `os.cpu_count()`; у каждой сигнатуры есть собственные тесты и ограничения.
   * Сворачивание условий версии во время компиляции: конструкции вида `sys.version_info >= (3, 14)` разрешаются на этапе сборки, исключая мертвые ветки кода.
 * **Динамическое определение версии установленного Python**:
-  * Компилятор автоматически определяет версию хостового окружения (например, Python 3.15.2 Free-Threaded) и генерирует точные константы для `sys.version`, `sys.version_info`, `sys.platform` и `sys.byteorder`.
-  * Функция `sys._is_gil_enabled()` в скомпилированном бинарнике возвращает `0`.
+   * Компилятор определяет хостовое окружение и генерирует поддерживаемые константы версии и платформы.
 * **Красивое отображение документации в терминале**:
   * Встроенный терминальный рендер `pyfasm docs` с выровненными таблицами псевдографики, рамками блоков кода и форматированием.
 * **Расширенные флаги командной строки**:
   * Добавлены флаги `--gui` / `-w` (подсистема Win32 GUI без консольного окна), `--console` / `-c` (консольная подсистема), `--python-version` / `--py-ver`, `--optimize` / `-O` и `--verbose` / `-v`.
 * **Набор современных примеров**:
-  * 11 готовых автономных примеров, демонстрирующих ООП, Tkinter, CustomTkinter, REST API на FastAPI и возможности Python 3.14/3.15.
+   * Примеры демонстрируют отдельные проверенные сценарии ООП, GUI, REST и версионных ветвей; это не гарантия всей библиотеки.
 * **Полная история изменений**: доступна в файле [CHANGELOG.md](https://github.com/eminsk/pyfasm/blob/main/CHANGELOG.md).
 
 ---
@@ -71,8 +74,8 @@
    - Настройка переменной `INCLUDE` не требуется.
 2. **Модули Modern SDK**:
    - `ui_fluent.inc`: Стилизация темной темы Fluent UI, owner-drawn элементы и скругленные карточки.
-   - `json_fast.inc`: Высокоскоростной SIMD JSON-парсер.
-   - `net_https.inc`: Нативный HTTPS/TLS клиент без внешних зависимостей.
+    - `json_fast.inc`: Нативные helpers для JSON.
+    - `net_https.inc`: Нативные helpers для WinINet/POSIX sockets HTTPS/TLS.
    - `data_structures.inc`: Динамические массивы, строковые буферы и хэш-таблицы.
    - `syntax_color.inc`: Токенизация и подсветка синтаксиса в реальном времени.
 3. **Движок Unicode и UTF-8 / UTF-16LE**:
@@ -157,52 +160,53 @@ pyfasm64 compile <source> [ПАРАМЕТРЫ]
 | Область | Поддерживаемые библиотеки | Нативная реализация |
 | :--- | :--- | :--- |
 | **Графический интерфейс** | `tkinter`, `customtkinter`, `PyQt5`, `PyQt6`, `flet` | Нативные Win32 GDI элементы, темная тема Fluent, динамическая разметка, маршрутизация сообщений ввода |
-| **2D-игры** | `pygame` (`display`, `event`, `draw`, `Rect`, `Clock`, `font`) | Двойная буферизация GDI без внешних библиотек и зависимостей |
+| **2D-игры** | Выбранные API `pygame` (`display`, `event`, `draw`, `Rect`, `Clock`, `font`) | Target-specific graphics adapter |
 | **Веб и REST API** | `fastapi`, `uvicorn` (`@app.get`, `@app.post`, обработка JSON) | Высокопроизводительный сервер HTTP/1.1 на Winsock2, встроенный парсер RFC-8259 JSON |
-| **Python 3.14 / 3.15** | `TypeAlias`, `def f[T]()`, `sumprod`, `batched`, `cpu_count` | Разрешение условий на этапе сборки, SIMD скалярное умножение, системный PEB-запрос процессоров |
-| **Параллелизм Zero-GIL** | `spawn_thread`, `wait_thread`, `atomic_add`, `atomic_sub` | Настоящие потоки ОС (`CreateThread` / `sys_clone`), аппаратные CPU-инструкции `lock` |
+| **Версионные возможности** | Выбранные `TypeAlias`, generic syntax, `sumprod`, `batched`, `cpu_count` | Разрешение условий на этапе сборки и target-specific adapters |
+| **Экспериментальные native threads** | `spawn_thread`, `wait_thread`, `atomic_add`, `atomic_sub` | Target-specific adapters; это не универсальная гарантия No-GIL и thread safety |
 | **Объектно-ориентированное**| `class`, `super()`, `@property`, `@staticmethod`, `@classmethod` | Таблицы виртуальных методов, идентификаторы классов, отраженные дандеры (`__radd__` и др.) |
 | **Память и буферы** | `alloc_memory`, `free_memory`, `buf[i]` | Прямое выделение страниц ОС (`VirtualAlloc` / `sys_mmap`), индексация по сырым указателям |
 
 ---
 
-## Сравнение целевых платформ
+## Цели и границы проверки платформ
 
 | Архитектурный аспект | Windows x86-64 | Linux x86-64 | Apple macOS x86-64 |
 | :--- | :--- | :--- | :--- |
 | **Формат файла** | PE32+ (PE64) Console / GUI / DLL | Исполняемый ELF64 (Тип 3) | Mach-O 64 (`MH_MAGIC_64`) |
 | **Соглашение о вызовах** | Microsoft x64 ABI (Shadow Space) | System V AMD64 ABI | System V AMD64 ABI |
 | **Системный интерфейс** | Win32 API (`kernel32.dll`, `user32.dll`) | Прямые сисколы ядра Linux | Прямые сисколы Darwin BSD |
-| **Внешние зависимости** | Нет (только системные библиотеки ОС) | **0% libc / 0% glibc** | **0% libSystem / 0% dyld** |
-| **Типичный размер файла** | **~2.5 КБ** | **~1.8 КБ** | **~2.4 КБ** |
+| **Проверка релиза** | Обязательный нативный suite Windows | Conda native differential smoke | Conda smoke на Intel runner |
+
+Эти строки описывают форматы целей, а не универсальную переносимость.
+В release workflow ELF64 и x86_64 Mach-O действительно запускаются на
+соответствующих x86_64 ОС. Apple ARM64 и universal binary не заявляются.
 
 ---
 
-## Тесты производительности
+## Производительность
 
-Тестирование на процессорах AMD Ryzen / Intel Core x86_64:
-
-| Тест | CPython 3.12 | PyPy 3.10 (JIT) | PyFASM64 Native x64 | Ускорение относительно CPython |
-| :--- | :--- | :--- | :--- | :--- |
-| **Числа Фибоначчи ($N=40$)** | 12 450 мс | 620 мс | **< 1 мс** | **> 12 000x** |
-| **Решето Эратосфена (100k)** | 185 мс | 18 мс | **< 1 мс** | **> 180x** |
-| **Параллельный счётчик (8 потоков)** | 4 210 мс (борьба за GIL) | 1 840 мс | **47 мс (Zero-GIL)** | **> 89x** |
-| **Размер исполняемого файла** | ~35 МБ (PyInstaller) | N/A | **2.5 КБ** | **> 14 000x меньше** |
+Сравнительные claims по производительности пока не входят в контракт
+релиза. Перед публикацией benchmark нужно запускать на том же исходнике,
+интерпретаторе, ОС и параметрах compiler.
 
 ---
 
 ## Тестирование и верификация
 
-Каждый коммит и релиз автоматически тестируется во всех поддерживаемых средах:
+Обязательные release-проверки намеренно уже заявленного диапазона:
 
 ```bash
 uv run pytest
 ```
 
-* **Матрица совместимости**: CPython 3.8, 3.9, 3.10, 3.11, 3.12, 3.13, 3.14, 3.15, 3.16.
-* **Матрица No-GIL**: Free-Threaded Python 3.13t, 3.14t, 3.15t, 3.16t.
-* **Матрица PyPy**: PyPy 3.8 – 3.12.
-* **Статус тестового набора**: 100% тестов успешно пройдено (154/154).
+* **Обязательный host suite**: Windows x64 CPython 3.15.
+* **Native target smoke**: установленный через Conda пакет на Linux x86_64 и
+  Intel macOS x86_64, с запуском ELF64/Mach-O и сравнением с CPython.
+* **Экспериментальные hosts**: CPython 3.8/3.12, free-threaded и PyPy
+  запускаются только вручную до устранения их failures и различий платформ.
+* Успешная генерация ASM без запуска целевого бинарника не считается
+  release qualification.
 
 ---
 

@@ -1,4 +1,4 @@
-"""PyFASM Example 11: Python 3.14 & 3.15 Language Features
+"""PyFASM Example 11: Version-aware Python 3.12+ Features
 Demonstrates dynamic Python environment version detection, PEP 695 type aliases,
 generic type parameters, math.sumprod, itertools.batched, and OS CPU detection.
 
@@ -22,7 +22,7 @@ def identity[T](val: T) -> T:
 
 def main():
     print("================================================================")
-    print("  PyFASM Native Python 3.14 & 3.15 Feature Suite")
+    print("  PyFASM Version-aware Native Feature Suite")
     print("================================================================")
 
     # Automatic environment version detection
@@ -32,7 +32,7 @@ def main():
 
     # Conditional compilation / version branch folding
     if sys.version_info >= (3, 14):
-        print("Active Target    : Python 3.14+ / 3.15 Modern Execution Mode")
+        print("Active Target    : Python 3.14+ version branch")
     else:
         print("Active Target    : Backward-Compatible Legacy Python Mode")
 

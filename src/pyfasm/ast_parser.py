@@ -63,6 +63,12 @@ class FunctionSymbol:
     is_classmethod: bool = False
     is_closure: bool = False
     is_dynamic_return: bool = False
+    # A source module can contain the same Python symbol names as another
+    # source module.  Keep the Python name for diagnostics, but give codegen a
+    # stable module-qualified label and the imports visible from that module.
+    module_prefix: str = ""
+    asm_name: str = ""
+    import_aliases: Dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -75,6 +81,10 @@ class PropertySymbol:
 @dataclass
 class ClassSymbol:
     name: str
+    # ``name`` remains the source spelling for diagnostics.  Qualified class
+    # keys keep imported classes with the same short name distinct.
+    module_prefix: str = ""
+    qualified_name: str = ""
     methods: Dict[str, FunctionSymbol] = field(default_factory=dict)
     fields: List[str] = field(default_factory=list)
     bases: List[str] = field(default_factory=list)
@@ -133,6 +143,10 @@ class ParsedModule:
     type_aliases: Dict[str, PyFasmType] = field(default_factory=dict)
     cell_val_types: Dict[str, PyFasmType] = field(default_factory=dict)
     python_version: Tuple[int, int] = field(default_factory=lambda: (sys.version_info.major, sys.version_info.minor))
+    # Dotted source module name -> unique internal prefix, e.g. ``pkg.a`` ->
+    # ``pkg_a``.  This is intentionally metadata, not a Python runtime module
+    # table: standalone native compilation does not import user code.
+    module_prefixes: Dict[str, str] = field(default_factory=dict)
 
     def has_library(self, *names: str) -> bool:
         """Check if any of the specified library names is installed in project or imported."""
@@ -1638,6 +1652,9 @@ class AstAnalyzer:
         self._flt_counter = 0
         self._current_source_file: Optional[str] = None
         self._current_mod_prefix: str = ""
+        self._current_import_aliases: Dict[str, str] = {}
+        self._file_module_names: Dict[Path, str] = {}
+        self._file_import_aliases: Dict[Path, Dict[str, str]] = {}
         self._closure_cap_types: Dict[str, List[PyFasmType]] = {}
         self._genexp_arg_types: Dict[str, List[PyFasmType]] = {}
         self._current_func_name: str = ""
@@ -1722,6 +1739,75 @@ class AstAnalyzer:
                         hint="Check the project's environment and import paths; use --strict to reject unresolved imports.",
                     )
                 )
+
+        def _validate_import_rebindings(container: ast.AST) -> None:
+            """Reject ambiguous native bindings instead of choosing one silently.
+
+            Native compilation currently represents an imported function/class
+            as a direct code address.  That is sufficient for sequential
+            imports with one stable target, but it cannot represent a Python
+            binding whose target changes at runtime (for example two branches
+            importing different ``f`` symbols under the same name).  Emitting
+            the last statically seen target would be incorrect, so diagnose
+            the boundary at the import site.
+            """
+            scopes: List[ast.AST] = [container]
+            scopes.extend(
+                node for node in ast.walk(container)
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            )
+            for scope in scopes:
+                bindings: Dict[str, Tuple[str, ast.AST]] = {}
+                reported: Set[str] = set()
+                for node in walk_local_scope(scope):
+                    if isinstance(node, ast.Import):
+                        imported = [
+                            (alias.asname or alias.name.split(".")[0], alias.name, alias)
+                            for alias in node.names
+                        ]
+                    elif isinstance(node, ast.ImportFrom):
+                        base = "." * getattr(node, "level", 0) + (node.module or "")
+                        imported = [
+                            (
+                                alias.asname or alias.name,
+                                f"{base}.{alias.name}" if base else alias.name,
+                                alias,
+                            )
+                            for alias in node.names
+                            if alias.name != "*"
+                        ]
+                    else:
+                        continue
+                    for binding, target, target_node in imported:
+                        previous = bindings.get(binding)
+                        if previous is None:
+                            bindings[binding] = (target, target_node)
+                            continue
+                        if previous[0] == target or binding in reported:
+                            continue
+                        reported.add(binding)
+                        import_node = target_node if isinstance(target_node, ast.AST) else node
+                        i_ln, i_col, i_end = self._ast_span(import_node)
+                        module.diagnostics.append(
+                            CompilerDiagnostic(
+                                severity="error",
+                                code="E3003",
+                                message=(
+                                    f"Imported binding '{binding}' has multiple runtime targets "
+                                    f"('{previous[0]}' and '{target}'), which native codegen "
+                                    "cannot represent safely"
+                                ),
+                                file_path=key,
+                                lineno=i_ln,
+                                col_offset=i_col,
+                                end_col_offset=i_end,
+                                source_line=_line_at(i_ln),
+                                hint=(
+                                    "Use distinct aliases for the imported symbols, or bundle "
+                                    "with `--include-runtime` for dynamic Python import semantics."
+                                ),
+                            )
+                        )
 
         for node in ast.walk(tree):
             ln, col, end_col = self._ast_span(node)
@@ -1845,6 +1931,7 @@ class AstAnalyzer:
                 encl_bounds.pop()
 
         _validate_nonlocal_container(tree, [])
+        _validate_import_rebindings(tree)
 
         # ast.parse alone accepts structurally invalid programs such as a return
         # outside a function, a break outside a loop and duplicate parameters.
@@ -2045,10 +2132,27 @@ class AstAnalyzer:
 
         module = ParsedModule()
         self._visited_files.clear()
+        self._file_module_names.clear()
+        self._file_import_aliases.clear()
+        self._current_import_aliases = {}
 
         self._detect_project_libraries(module)
         # Recursively parse entry script and all internal project dependencies
-        self._parse_file_recursive(entry_path, module, is_entry=True)
+        self._parse_file_recursive(entry_path, module, is_entry=True, module_name="")
+
+        # Import aliases are intentionally resolved after the complete source
+        # graph has been visited.  This also handles circular imports where
+        # one side was not extracted when the other side was first scanned.
+        for alias_map in self._file_import_aliases.values():
+            for local_name, target_name in alias_map.items():
+                target_fn = module.functions.get(target_name)
+                if target_fn is not None:
+                    module.functions[local_name] = target_fn
+        module.module_prefixes.update({
+            name: self._safe_module_prefix(name)
+            for name in self._file_module_names.values()
+            if name
+        })
 
         # Fallback entry point resolution if main was imported or namespaced
         if module.main_func is None:
@@ -2126,6 +2230,289 @@ class AstAnalyzer:
                 return cand6
 
         return None
+
+    @staticmethod
+    def _safe_module_prefix(module_name: str) -> str:
+        """Return a deterministic assembler-safe prefix for a dotted module name."""
+        parts = [
+            re.sub(r"[^a-zA-Z0-9_]", "_", part)
+            for part in module_name.split(".")
+            if part
+        ]
+        prefix = "_".join(parts)
+        if prefix and prefix[0].isdigit():
+            prefix = f"_{prefix}"
+        return prefix
+
+    def _module_name_for_path(self, path: Path, fallback: str = "") -> str:
+        """Best-effort dotted module name for a source path.
+
+        ``project/src/foo.py`` is deliberately treated as ``foo`` rather than
+        ``src.foo``.  For site-packages files the import name supplied by the
+        resolver remains the authoritative name and is stored separately.
+        """
+        real_path = path.resolve()
+        try:
+            rel = real_path.relative_to(self.project_root or real_path.parent)
+        except ValueError:
+            return fallback
+        parts = list(rel.parts)
+        if parts and parts[0].lower() == "src":
+            parts = parts[1:]
+        if not parts:
+            return fallback
+        if parts[-1] == "__init__.py":
+            parts = parts[:-1]
+        else:
+            parts[-1] = Path(parts[-1]).stem
+        return ".".join(parts) or fallback
+
+    def _module_prefix_for_path(self, path: Path, module_name: str = "") -> str:
+        name = module_name or self._file_module_names.get(path.resolve(), "")
+        if not name:
+            name = self._module_name_for_path(path)
+        return self._safe_module_prefix(name)
+
+    def _import_module_name(
+        self,
+        node: ast.ImportFrom,
+        current_module_name: str,
+        current_path: Path,
+        suffix: str = "",
+    ) -> str:
+        """Resolve a relative ``from`` import to its absolute dotted name."""
+        module_parts = [p for p in (node.module or "").split(".") if p]
+        if not node.level:
+            base_parts = module_parts
+        else:
+            if current_path.name == "__init__.py":
+                package_parts = [p for p in current_module_name.split(".") if p]
+            else:
+                package_parts = [p for p in current_module_name.split(".")[:-1] if p]
+            trim = node.level - 1
+            if trim:
+                package_parts = package_parts[:max(0, len(package_parts) - trim)]
+            base_parts = package_parts + module_parts
+        if suffix:
+            base_parts += [suffix]
+        return ".".join(base_parts)
+
+    @staticmethod
+    def _append_unique_path(
+        result: List[Tuple[Path, str]],
+        path: Optional[Path],
+        module_name: str,
+    ) -> None:
+        if path is None:
+            return
+        resolved = path.resolve()
+        if any(existing.resolve() == resolved for existing, _ in result):
+            return
+        result.append((resolved, module_name))
+
+    def _local_module_chain(
+        self,
+        target: Optional[Path],
+        module_name: str,
+        current_dir: Path,
+        relative: bool,
+    ) -> List[Tuple[Path, str]]:
+        """Return package initializers followed by a local module.
+
+        Python executes package ``__init__.py`` files before a submodule.  The
+        old resolver only returned the leaf file, which made package imports
+        both incomplete and incorrectly ordered.
+        """
+        if target is None:
+            return []
+        target = target.resolve()
+        result: List[Tuple[Path, str]] = []
+        module_parts = [p for p in module_name.split(".") if p]
+
+        package_dirs: List[Path] = []
+        cursor = target.parent
+        while (cursor / "__init__.py").is_file():
+            package_dirs.append(cursor)
+            cursor = cursor.parent
+        for index, package_dir in enumerate(reversed(package_dirs), start=1):
+            package_name = ".".join(module_parts[:index])
+            if package_name:
+                self._append_unique_path(result, package_dir / "__init__.py", package_name)
+
+        self._append_unique_path(result, target, module_name)
+        return result
+
+    def _resolve_relative_local_module(
+        self,
+        current_path: Path,
+        level: int,
+        parts: List[str],
+    ) -> Optional[Path]:
+        """Resolve a relative import from the importing file's package."""
+        package_dir = current_path.parent
+        # ``from .x`` starts in the current package; each additional dot
+        # moves one package up.
+        for _ in range(max(0, level - 1)):
+            package_dir = package_dir.parent
+        if not parts:
+            return package_dir / "__init__.py" if (package_dir / "__init__.py").is_file() else None
+        for candidate in (
+            package_dir.joinpath(*parts, "__init__.py"),
+            package_dir.joinpath(*parts).with_suffix(".py"),
+        ):
+            if candidate.is_file():
+                return candidate.resolve()
+        return None
+
+    def _import_targets(
+        self,
+        node: ast.AST,
+        current_path: Path,
+        current_module_name: str,
+    ) -> List[Tuple[Path, str]]:
+        """Find local files affected by one import statement in execution order."""
+        targets: List[Tuple[Path, str]] = []
+        current_dir = current_path.parent
+
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                target_name = alias.name
+                target = self._resolve_local_module(target_name, current_dir, relative=False)
+                targets.extend(self._local_module_chain(target, target_name, current_dir, False))
+            return targets
+
+        if not isinstance(node, ast.ImportFrom):
+            return targets
+
+        base_name = self._import_module_name(node, current_module_name, current_path)
+        base_target = (
+            self._resolve_relative_local_module(
+                current_path,
+                node.level,
+                [p for p in (node.module or "").split(".") if p],
+            )
+            if node.level
+            else self._resolve_local_module(base_name, current_dir, relative=False)
+        )
+        targets.extend(self._local_module_chain(
+            base_target,
+            base_name,
+            current_dir,
+            bool(node.level),
+        ))
+
+        # ``from package import child`` first imports the package and then
+        # resolves/execut es the child module if it is a local source file.
+        if node.module:
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                child_name = self._import_module_name(
+                    node,
+                    current_module_name,
+                    current_path,
+                    suffix=alias.name,
+                )
+                child_target = (
+                    self._resolve_relative_local_module(
+                        current_path,
+                        node.level,
+                        [p for p in (node.module or "").split(".") if p] + [alias.name],
+                    )
+                    if node.level
+                    else self._resolve_local_module(child_name, current_dir, relative=False)
+                )
+                if child_target is not None:
+                    targets.extend(self._local_module_chain(
+                        child_target,
+                        child_name,
+                        current_dir,
+                        bool(node.level),
+                    ))
+        else:
+            # ``from . import child`` has no node.module, but each imported
+            # name is still a potential local submodule.
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                child_name = self._import_module_name(
+                    node,
+                    current_module_name,
+                    current_path,
+                    suffix=alias.name,
+                )
+                child_target = self._resolve_relative_local_module(
+                    current_path,
+                    node.level,
+                    [alias.name],
+                )
+                if child_target is not None:
+                    targets.extend(self._local_module_chain(
+                        child_target,
+                        child_name,
+                        current_dir,
+                        bool(node.level),
+                    ))
+        return targets
+
+    def _collect_import_aliases(
+        self,
+        tree: ast.AST,
+        current_path: Path,
+        current_module_name: str,
+    ) -> Dict[str, str]:
+        """Collect compile-time bindings without importing or executing code."""
+        aliases: Dict[str, str] = {}
+        if not isinstance(tree, ast.Module):
+            return aliases
+
+        # Only imports in the module body are visible when a function is
+        # entered.  Imports nested in a function are applied by codegen when
+        # that statement is reached; treating every ast.walk() result as a
+        # module-global binding made a later ``import b as x`` rewrite an
+        # earlier function-local ``import a as x``.
+        for node in tree.body:
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                aliases.update(self._import_aliases_for_node(
+                    node, current_path, current_module_name,
+                ))
+        return aliases
+
+    def _import_aliases_for_node(
+        self,
+        node: ast.AST,
+        current_path: Path,
+        current_module_name: str,
+    ) -> Dict[str, str]:
+        """Return the native module/function prefixes bound by one import."""
+        aliases: Dict[str, str] = {}
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                binding = alias.asname or alias.name.split(".")[0]
+                # ``import pkg.sub`` binds ``pkg``; dotted receiver
+                # resolution uses the complete path from the AST.
+                bound_name = alias.name if alias.asname else alias.name.split(".")[0]
+                aliases[binding] = self._safe_module_prefix(bound_name)
+        elif isinstance(node, ast.ImportFrom):
+            base_name = self._import_module_name(node, current_module_name, current_path)
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                binding = alias.asname or alias.name
+                child_name = self._import_module_name(
+                    node,
+                    current_module_name,
+                    current_path,
+                    suffix=alias.name,
+                )
+                child_prefix = self._safe_module_prefix(child_name)
+                base_prefix = self._safe_module_prefix(base_name)
+                # A from-import normally binds a function/class from the
+                # module.  A child module uses the same qualified prefix.
+                aliases[binding] = (
+                    f"{base_prefix}_{alias.name}" if base_prefix else child_prefix
+                )
+        return aliases
 
     @staticmethod
     def _normalize_http_path(prefix: str, route_path: str) -> str:
@@ -2233,7 +2620,13 @@ class AstAnalyzer:
             resolved.append((owner, method, full_path, fn_key))
         return resolved
 
-    def _parse_file_recursive(self, path: Path, module: ParsedModule, is_entry: bool = False) -> None:
+    def _parse_file_recursive(
+        self,
+        path: Path,
+        module: ParsedModule,
+        is_entry: bool = False,
+        module_name: str = "",
+    ) -> None:
         real_path = path.resolve()
 
         # Prevent circular imports and duplicate processing
@@ -2291,9 +2684,14 @@ class AstAnalyzer:
             module.diagnostics.append(from_syntax_error(e, file_path=str(real_path), source_text=source_code))
             return
 
-        mod_prefix_pre = "" if is_entry else re.sub(r'[^a-zA-Z0-9_]', '_', real_path.stem)
-        if mod_prefix_pre and mod_prefix_pre[0].isdigit():
-            mod_prefix_pre = f"_{mod_prefix_pre}"
+        if is_entry:
+            module_name = ""
+        elif not module_name:
+            module_name = self._module_name_for_path(real_path)
+        self._file_module_names[real_path] = module_name
+        mod_prefix_pre = self._safe_module_prefix(module_name)
+        if module_name:
+            module.module_prefixes[module_name] = mod_prefix_pre
         pending_routes = self._prepare_fastapi_routes_in_tree(tree, mod_prefix=mod_prefix_pre)
 
         self._validate_ast_tree(tree, module, str(real_path), source_code, current_dir=real_path.parent)
@@ -2329,64 +2727,50 @@ class AstAnalyzer:
                 elif isinstance(node.value, float):
                     self.get_or_create_float(node.value)
 
-        mod_prefix = re.sub(r'[^a-zA-Z0-9_]', '_', real_path.stem)
-        if mod_prefix and mod_prefix[0].isdigit():
-            mod_prefix = f"_{mod_prefix}" 
+        mod_prefix = mod_prefix_pre
 
-        # 2. Discover and recursively parse imported project modules across entire AST first (topological post-order)
+        # Resolve all imports before extracting this module so that imported
+        # functions, package initializers, and alias bindings are available to
+        # semantic analysis.  The import nodes retain their native execution
+        # point; codegen will emit guarded initializer calls there.
+        import_aliases = self._collect_import_aliases(tree, real_path, module_name)
+        self._file_import_aliases[real_path] = import_aliases
         for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name in ("pyfasm", "pyfasm64") or alias.name.startswith(("pyfasm.", "pyfasm64.")):
-                        continue
-                    dep = self._resolve_local_module(alias.name, real_path.parent)
-                    if dep and dep != real_path:
-                        self._parse_file_recursive(dep, module, is_entry=False)
-            elif isinstance(node, ast.ImportFrom):
-                mod_name = node.module or ""
-                import_dir = real_path.parent
-                if node.level:
-                    for _ in range(node.level - 1):
-                        import_dir = import_dir.parent
-                if not mod_name and node.names:
-                    for alias in node.names:
-                        dep = self._resolve_local_module(alias.name, import_dir, relative=bool(node.level))
-                        if dep and dep != real_path:
-                            self._parse_file_recursive(dep, module, is_entry=False)
-                elif mod_name:
-                    if mod_name in ("pyfasm", "pyfasm64") or mod_name.startswith(("pyfasm.", "pyfasm64.")):
-                        continue
-                    dep = self._resolve_local_module(mod_name, import_dir, relative=bool(node.level))
-                    if dep and dep != real_path:
-                        self._parse_file_recursive(dep, module, is_entry=False)
+            if not isinstance(node, (ast.Import, ast.ImportFrom)):
+                continue
+            init_names: List[str] = []
+            for dep_path, dep_name in self._import_targets(node, real_path, module_name):
+                dep_prefix = self._module_prefix_for_path(dep_path, dep_name)
+                if dep_path.resolve() == real_path:
+                    continue
+                init_name = f"_pyfasm_modinit_{dep_prefix}" if dep_prefix else ""
+                if init_name and init_name not in init_names:
+                    init_names.append(init_name)
+                self._parse_file_recursive(
+                    dep_path,
+                    module,
+                    is_entry=False,
+                    module_name=dep_name,
+                )
+            setattr(node, "_pyfasm_init_names", init_names)
+            setattr(
+                node,
+                "_pyfasm_import_aliases",
+                self._import_aliases_for_node(
+                    node, real_path, module_name,
+                ),
+            )
 
-                    # `from package import submodule` must also discover the submodule.
-                    if dep and dep.name == "__init__.py":
-                        for alias in node.names:
-                            child = self._resolve_local_module(alias.name, dep.parent, relative=True)
-                            if child and child != real_path:
-                                self._parse_file_recursive(child, module, is_entry=False)
-
-                    # Register import aliases: `from mod import name as alias`
-                    for alias in node.names:
-                        imported_name = alias.name
-                        local_alias = alias.asname
-                        if local_alias and local_alias != imported_name:
-                            orig_fn = module.functions.get(imported_name)
-                            if not orig_fn:
-                                mod_stem = mod_name.lstrip(".").split(".")[-1] if mod_name else ""
-                                prefixed = f"{mod_stem}_{imported_name}" if mod_stem else imported_name
-                                orig_fn = module.functions.get(prefixed)
-                            if orig_fn and local_alias not in module.functions:
-                                module.functions[local_alias] = orig_fn
-
-        # 3. Extract functions and top-level code from this module
+        # Extract functions and top-level code from this module.
         prev_file = self._current_source_file
+        prev_aliases = self._current_import_aliases
         self._current_source_file = str(real_path)
+        self._current_import_aliases = dict(import_aliases)
         try:
             self._extract_top_level_and_functions(tree, module, is_entry=is_entry, mod_prefix=mod_prefix)
         finally:
             self._current_source_file = prev_file
+            self._current_import_aliases = prev_aliases
 
         # 4. Finalize any harvested FastAPI routes with resolved handler return/param types
         self._finalize_http_routes(pending_routes, module, mod_prefix_pre=mod_prefix_pre)
@@ -2586,15 +2970,20 @@ class AstAnalyzer:
                     top_level_stmts.extend(self._capture_function_defaults(stmt, module))
                     func_defs.append(stmt)
                     fn = self._analyze_function(stmt)
-                    added_primary = fn.name not in module.functions
+                    fn.module_prefix = mod_prefix
+                    fn.asm_name = f"{mod_prefix}_{fn.name}" if mod_prefix else fn.name
+                    fn.import_aliases = dict(self._current_import_aliases)
+                    primary_key = f"{mod_prefix}_{fn.name}" if mod_prefix else fn.name
+                    added_primary = is_entry or primary_key not in module.functions
                     if added_primary:
-                        module.functions[fn.name] = fn
+                        module.functions[primary_key] = fn
+                    # Preserve the historical short-name lookup only when it
+                    # is not already owned by another module.  Codegen uses
+                    # the qualified key for module-local references.
                     added_alias = False
-                    if mod_prefix:
-                        alias_name = f"{mod_prefix}_{fn.name}"
-                        if alias_name not in module.functions:
-                            module.functions[alias_name] = fn
-                            added_alias = True
+                    if mod_prefix and fn.name not in module.functions:
+                        module.functions[fn.name] = fn
+                        added_alias = True
                     owned_fn_keys.append((stmt, added_primary, added_alias))
                     if is_entry and fn.name == "main":
                         module.main_func = fn
@@ -2603,7 +2992,10 @@ class AstAnalyzer:
                     if cls_assigns:
                         top_level_stmts.extend(cls_assigns)
                 elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
-                    continue
+                    # Imports are executable statements in Python.  Their
+                    # initializer calls are attached to the AST node during
+                    # dependency discovery and emitted at this exact point.
+                    top_level_stmts.append(stmt)
                 elif isinstance(stmt, ast.If):
                     is_main_guard = False
                     if isinstance(stmt.test, ast.Compare):
@@ -2657,6 +3049,9 @@ class AstAnalyzer:
                         col_offset=0
                     )
                     fn_sym = self._analyze_function(entry_fn_def)
+                    fn_sym.module_prefix = mod_prefix
+                    fn_sym.asm_name = f"{mod_prefix}_{fn_sym.name}" if mod_prefix else fn_sym.name
+                    fn_sym.import_aliases = dict(self._current_import_aliases)
                     module.functions["main"] = fn_sym
                     module.main_func = fn_sym
                 else:
@@ -2695,8 +3090,11 @@ class AstAnalyzer:
                     module.functions["_pyfasm_top_level_init"] = fn_sym
                     if "_pyfasm_top_level_init" not in module.module_inits:
                         module.module_inits.append("_pyfasm_top_level_init")
-            elif not is_entry and mod_prefix and top_level_stmts:
+            elif not is_entry and mod_prefix:
                 init_fn_name = f"_pyfasm_modinit_{mod_prefix}"
+                guard_name = f"_pyfasm_init_guard_{mod_prefix}"
+                module.global_vars.setdefault(guard_name, 0)
+                module.global_var_types.setdefault(guard_name, TYPE_INT)
                 assigned_names = []
                 for s in top_level_stmts:
                     if isinstance(s, ast.Assign):
@@ -2719,6 +3117,9 @@ class AstAnalyzer:
                     col_offset=0
                 )
                 fn_sym = self._analyze_function(init_fn_def)
+                fn_sym.module_prefix = mod_prefix
+                fn_sym.asm_name = init_fn_name
+                fn_sym.import_aliases = dict(self._current_import_aliases)
                 module.functions[init_fn_name] = fn_sym
                 if init_fn_name not in module.module_inits:
                     module.module_inits.append(init_fn_name)
@@ -2727,10 +3128,19 @@ class AstAnalyzer:
             # in top-level statements propagate return/variable types everywhere.
             for fn_def, added_primary, added_alias in owned_fn_keys:
                 fn2 = self._analyze_function(fn_def)
-                if added_primary:
-                    module.functions[fn2.name] = fn2
+                fn2.module_prefix = mod_prefix
+                fn2.asm_name = f"{mod_prefix}_{fn2.name}" if mod_prefix else fn2.name
+                fn2.import_aliases = dict(self._current_import_aliases)
+                primary_key = f"{mod_prefix}_{fn2.name}" if mod_prefix else fn2.name
+                if added_primary or primary_key in module.functions:
+                    module.functions[primary_key] = fn2
                 if added_alias and mod_prefix:
-                    module.functions[f"{mod_prefix}_{fn2.name}"] = fn2
+                    # The first pass installed the short compatibility alias
+                    # next to the qualified key.  Replace that alias with
+                    # the second-pass symbol as well; otherwise both entries
+                    # refer to distinct FunctionSymbol instances with the
+                    # same assembler label and codegen emits the body twice.
+                    module.functions[fn2.name] = fn2
                 if is_entry and fn2.name == "main":
                     module.main_func = fn2
         finally:
@@ -2783,14 +3193,29 @@ class AstAnalyzer:
 
     def _analyze_class(self, node: ast.ClassDef, module: ParsedModule, mod_prefix: str = "") -> ClassSymbol:
         cls_name = node.name
+        qualified_cls_name = f"{mod_prefix}_{cls_name}" if mod_prefix else cls_name
         bases = []
         for b in node.bases:
             if isinstance(b, ast.Name):
-                bases.append(b.id)
+                base_name = b.id
             elif isinstance(b, ast.Attribute):
-                bases.append(b.attr)
+                base_name = b.attr
+            else:
+                continue
+            imported_base = self._current_import_aliases.get(base_name)
+            if imported_base and imported_base in module.classes:
+                base_name = imported_base
+            elif mod_prefix and f"{mod_prefix}_{base_name}" in module.classes:
+                base_name = f"{mod_prefix}_{base_name}"
+            bases.append(base_name)
 
-        cls_sym = ClassSymbol(name=cls_name, bases=bases, ast_node=node)
+        cls_sym = ClassSymbol(
+            name=cls_name,
+            module_prefix=mod_prefix,
+            qualified_name=qualified_cls_name,
+            bases=bases,
+            ast_node=node,
+        )
 
         # Inherit known field types & classes from base classes
         for base in bases:
@@ -2820,9 +3245,9 @@ class AstAnalyzer:
                     if isinstance(item.value, ast.Constant):
                         val = item.value.value
                     cls_sym.class_attrs[fname] = val
-                    global_name = f"{cls_name}_{fname}"
-                    module.global_vars[global_name] = 0
-                    module.global_vars[fname] = 0
+                    global_name = f"{qualified_cls_name}_{fname}"
+                    module.global_vars.setdefault(global_name, 0)
+                    module.global_vars.setdefault(fname, 0)
                     if ann_t is None:
                         vt = self._infer_node_type(item.value, {})
                         cls_sym.field_types[fname] = vt
@@ -2841,9 +3266,9 @@ class AstAnalyzer:
                         if isinstance(item.value, ast.Constant):
                             val = item.value.value
                         cls_sym.class_attrs[tgt.id] = val
-                        global_name = f"{cls_name}_{tgt.id}"
-                        module.global_vars[global_name] = 0
-                        module.global_vars[tgt.id] = 0
+                        global_name = f"{qualified_cls_name}_{tgt.id}"
+                        module.global_vars.setdefault(global_name, 0)
+                        module.global_vars.setdefault(tgt.id, 0)
                         vt = self._infer_node_type(item.value, {})
                         cls_sym.field_types[tgt.id] = vt
                         if isinstance(vt, InstanceType):
@@ -2874,9 +3299,11 @@ class AstAnalyzer:
                                 if isinstance(ann_t, InstanceType):
                                     cls_sym.field_classes[sub.target.attr] = ann_t.class_name
         cls_sym.fields = fields
-        module.classes[cls_name] = cls_sym
-        if mod_prefix:
-            module.classes[f"{mod_prefix}_{cls_name}"] = cls_sym
+        # Keep one short compatibility alias for old analyzer consumers, but
+        # never replace it when another imported module defines the same
+        # source-level class name.  Qualified keys are authoritative.
+        module.classes.setdefault(cls_name, cls_sym)
+        module.classes[qualified_cls_name] = cls_sym
 
         def _register_class_methods() -> None:
             for item in node.body:
@@ -2903,7 +3330,9 @@ class AstAnalyzer:
                     is_static=is_static,
                     is_classmethod=is_clsmethod,
                 )
-                m_fn.class_name = cls_name
+                m_fn.class_name = qualified_cls_name
+                m_fn.module_prefix = mod_prefix
+                m_fn.import_aliases = dict(self._current_import_aliases)
 
                 if is_static:
                     cls_sym.static_methods.add(item.name)
@@ -2913,7 +3342,7 @@ class AstAnalyzer:
                         for sub in walk_local_scope(item):
                             if isinstance(sub, ast.Return) and isinstance(sub.value, ast.Call):
                                 if isinstance(sub.value.func, ast.Name) and sub.value.func.id in ("cls", cls_name):
-                                    m_fn.return_type = InstanceType(class_name=cls_name)
+                                    m_fn.return_type = InstanceType(class_name=qualified_cls_name)
                                     break
 
                 # Record exact inferred types for `self.<field> = <expr>` assignments
@@ -2954,33 +3383,35 @@ class AstAnalyzer:
 
                 if is_prop_getter:
                     prop_name = item.name
-                    getter_name = f"{cls_name}_get_{prop_name}"
+                    getter_name = f"{qualified_cls_name}_get_{prop_name}"
                     m_fn.name = getter_name
+                    m_fn.asm_name = getter_name
                     cls_sym.methods[getter_name] = m_fn
                     module.functions[getter_name] = m_fn
-                    module.functions[f"{cls_name}_{prop_name}"] = m_fn
+                    module.functions.setdefault(f"{cls_name}_get_{prop_name}", m_fn)
+                    module.functions.setdefault(f"{cls_name}_{prop_name}", m_fn)
                     if prop_name not in cls_sym.properties:
                         cls_sym.properties[prop_name] = PropertySymbol(name=prop_name)
                     cls_sym.properties[prop_name].getter_name = getter_name
                 elif prop_setter_target:
                     prop_name = prop_setter_target
-                    setter_name = f"{cls_name}_set_{prop_name}"
+                    setter_name = f"{qualified_cls_name}_set_{prop_name}"
                     m_fn.name = setter_name
+                    m_fn.asm_name = setter_name
                     cls_sym.methods[setter_name] = m_fn
                     module.functions[setter_name] = m_fn
+                    module.functions.setdefault(f"{cls_name}_set_{prop_name}", m_fn)
                     if prop_name not in cls_sym.properties:
                         cls_sym.properties[prop_name] = PropertySymbol(name=prop_name)
                     cls_sym.properties[prop_name].setter_name = setter_name
                 else:
-                    method_name = f"{cls_name}_{item.name}"
+                    method_name = f"{qualified_cls_name}_{item.name}"
                     m_fn.name = method_name  # Ensure class method has unique namespaced symbol name
+                    m_fn.asm_name = method_name
                     cls_sym.methods[item.name] = m_fn
                     module.functions[method_name] = m_fn
-                    if mod_prefix:
-                        pref_name = f"{mod_prefix}_{cls_name}_{item.name}"
-                        module.functions[pref_name] = m_fn
+                    module.functions.setdefault(f"{cls_name}_{item.name}", m_fn)
 
-        _register_class_methods()
         _register_class_methods()
 
         # Register constructor function symbol
@@ -3014,12 +3445,16 @@ class AstAnalyzer:
                 col_offset=0
             )
             init_fn = self._analyze_function(synth_node, owner_class=cls_name)
-            init_fn.class_name = cls_name
-            method_name = f"{cls_name}___init__"
+            init_fn.class_name = qualified_cls_name
+            init_fn.module_prefix = mod_prefix
+            init_fn.import_aliases = dict(self._current_import_aliases)
+            method_name = f"{qualified_cls_name}___init__"
             init_fn.name = method_name
+            init_fn.asm_name = method_name
             cls_sym.methods["__init__"] = init_fn
             cls_sym.methods[method_name] = init_fn
             module.functions[method_name] = init_fn
+            module.functions.setdefault(f"{cls_name}___init__", init_fn)
 
         ctor_args: List[VariableSymbol] = []
         if init_fn and len(init_fn.args) > 1:
@@ -3033,16 +3468,18 @@ class AstAnalyzer:
                 ))
 
         ctor_sym = FunctionSymbol(
-            name=cls_name,
+            name=qualified_cls_name,
             args=ctor_args,
             ast_node=init_fn.ast_node if init_fn else None,
             defaults=list(getattr(init_fn, "defaults", [])) if init_fn else [],
-            return_type=InstanceType(class_name=cls_name),
+            return_type=InstanceType(class_name=qualified_cls_name),
             stack_size=64
         )
-        module.functions[cls_name] = ctor_sym
-        if mod_prefix:
-            module.functions[f"{mod_prefix}_{cls_name}"] = ctor_sym
+        ctor_sym.module_prefix = mod_prefix
+        ctor_sym.asm_name = qualified_cls_name
+        ctor_sym.import_aliases = dict(self._current_import_aliases)
+        module.functions[qualified_cls_name] = ctor_sym
+        module.functions.setdefault(cls_name, ctor_sym)
 
         return class_assigns
 
@@ -4370,4 +4807,11 @@ class AstAnalyzer:
             is_classmethod=is_classmethod,
             is_closure=node.name.startswith("_pyfasm_closure_"),
             is_dynamic_return=is_dyn_ret,
+            module_prefix=getattr(self, "_current_mod_prefix", ""),
+            asm_name=(
+                f"{getattr(self, '_current_mod_prefix', '')}_{node.name}"
+                if getattr(self, "_current_mod_prefix", "")
+                else node.name
+            ),
+            import_aliases=dict(getattr(self, "_current_import_aliases", {})),
         )

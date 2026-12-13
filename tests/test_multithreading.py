@@ -18,7 +18,7 @@ def main() -> int:
     shared_mem = alloc_memory(64)
     shared_mem[0] = 0
 
-    # Spawn 4 native OS worker threads (No GIL, true CPU parallelism)
+    # Spawn 4 experimental native OS worker threads.
     t1 = spawn_thread(worker, shared_mem)
     t2 = spawn_thread(worker, shared_mem)
     t3 = spawn_thread(worker, shared_mem)

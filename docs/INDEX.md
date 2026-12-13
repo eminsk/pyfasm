@@ -1,6 +1,11 @@
 # PyFASM64 Documentation Hub
 
-Welcome to the official documentation for **PyFASM64** (`pyfasm` / `pyfasm64`) — an Ahead-of-Time (AOT) compiler and bundler that compiles Python 3.8–3.16, Free-Threaded No-GIL (3.13t–3.16t), and PyPy source projects directly into standalone **pure x86-64 Flat Assembler (FASM)** binaries (Windows PE64 `.exe`, `.dll`, Linux ELF64, Apple macOS Mach-O 64, and bare-metal MyOS flat binaries).
+Welcome to the official documentation for **PyFASM64** (`pyfasm` / `pyfasm64`) —
+an Ahead-of-Time (AOT) compiler and bundler for a checked Python subset. The
+native backend targets x86-64 FASM formats (Windows PE64, Linux ELF64 and
+Intel macOS Mach-O); the optional Windows runtime bundle uses CPython instead
+of translating third-party packages. Apple ARM64 and universal binaries are
+not currently claimed.
 
 ---
 
@@ -13,6 +18,7 @@ Welcome to the official documentation for **PyFASM64** (`pyfasm` / `pyfasm64`) �
 | [**CLI & Python API Reference**](CLI_AND_API.md) | Automation, CI & library users | All CLI commands (`compile`, `check`, `emit-asm`, `bundle`, `clean`, `docs`), `--strict`, and Python API |
 | [**Compiler Diagnostics & Error Codes**](ERRORS.md) | Troubleshooting & strict builds | Compiler errors and warnings, with examples and fixes |
 | [**Architecture & ABI Internals**](ARCHITECTURE.md) | Contributors & low-level engineers | Pipeline, memory layouts, Win64 / System V ABI, callee-saved preservation, PE64 `.rsrc` & `.reloc` |
+| [**План нативного компилятора после 2.6.0 (RU)**](ROADMAP_NATIVE_RU.md) | Разработка и планирование | Изменения 2.5.0 → 2.6.0, ограничения, этапы Windows/Linux/macOS, критерии выпуска |
 | [**Полное руководство на русском языке (RU)**](GUIDE_RU.md) | Русскоязычные пользователи | Полный гайд: установка, структура проекта, классы и импорты, `check --strict` и диагностика ошибок |
 
 ---

@@ -1,5 +1,5 @@
-"""PyFASM Example 04: True Multi-Threading (No-GIL Concurrency)
-Demonstrates spawning 8 native OS threads across CPU cores with lock-free atomic increments.
+"""PyFASM Example 04: Experimental Native Threading
+Demonstrates spawning native OS threads with atomic increments.
 """
 
 def worker(counter_ptr: int) -> int:
@@ -11,7 +11,7 @@ def worker(counter_ptr: int) -> int:
 
 def main():
     print("================================================================")
-    print("  PyFASM True Multi-Threading Benchmark (Native OS Threads)")
+    print("  PyFASM Experimental Native Threading Benchmark")
     print("================================================================")
     print("Spawning 8 native OS threads across CPU cores...")
 
