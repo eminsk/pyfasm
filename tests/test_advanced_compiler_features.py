@@ -446,3 +446,84 @@ def test_win64_stack_probe_over_guard_page_limit(tmp_path: Path):
     assert p_proc.returncode == 0, p_proc.stderr
     assert p_proc.stdout.strip() == str(sum(i % 7 for i in range(700)))
 
+
+def test_aarch64_classes_closures_generators_const_init_and_codesign(tmp_path: Path, monkeypatch):
+    """AArch64 backend preserves body_func across class name load and emits full closure/generator/const-init helpers."""
+    src = """
+class Meta(type):
+    def __new__(mcs, name, bases, ns, flag=1):
+        return super().__new__(mcs, name, bases, ns)
+
+class Guarded(metaclass=Meta, flag=7):
+    def greet(self, who="world"):
+        return f"hi {who}"
+
+class Child(Guarded):
+    def greet(self, who="arm"):
+        return super().greet(who)
+
+def make_closure(scale=2, *, offset=1):
+    def inner(x, y=3, *args, k=4, **kwargs):
+        return (scale, offset, x, y, args, k, kwargs)
+    return inner
+
+def gen(items):
+    with Guarded():
+        yield from items
+
+async def coro(val):
+    return val + 1
+"""
+    mod = ir.lower_python_to_ir(src, module_name="arm_sem")
+    prog = ir.IRProgram(modules={"arm_sem": mod}, entry_module="arm_sem", all_functions=dict(mod.functions))
+
+    for tgt in ("macos-arm64", "linux-arm64"):
+        be = AArch64Backend(tgt)
+        blob, asm_s = (
+            be.generate_macos_arm64_macho(prog, runtime_rel_dir="_runtime")
+            if tgt == "macos-arm64"
+            else be.generate_linux_arm64_elf(prog, runtime_rel_dir="_runtime")
+        )
+        assert len(blob) > 0
+        for sym in (
+            "_pyfasm_init_consts:",
+            "_pyfasm_init_gen_types:",
+            "_pyfasm_make_gen_obj:",
+            "_pyfasm_gen_iter:",
+            "_pyfasm_gen_next:",
+            "_pyfasm_gen_send:",
+            "_pyfasm_gen_throw:",
+            "_pyfasm_gen_close:",
+            "_pyfasm_build_class:",
+            "_pyfasm_bind_call:",
+            "_pyfasm_cstr_init_table:",
+            "_pyfasm_exe_path_u8:",
+        ):
+            assert sym.rstrip(":") in asm_s, f"Missing {sym} in {tgt} asm"
+
+        # Ensure class builder receives body_func in x0 directly before `bl _pyfasm_build_class` (not clobbered by name)
+        lines = asm_s.splitlines()
+        call_idxs = [idx for idx, ln in enumerate(lines) if ln.strip() == "bl _pyfasm_build_class"]
+        assert len(call_idxs) >= 3
+        for idx in call_idxs:
+            window = "\n".join(lines[max(0, idx - 8) : idx])
+            assert "ldr x1, [x29" in window and ("ldr x0, [x29" in window or "mov x0, x" in window)
+
+    # Verify ProjectCompiler calls codesign for macos-arm64 standalone executables when on Darwin
+    fake_bin = tmp_path / "arm64_app"
+    fake_bin.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 64)
+    seen_cmds: list[list[str]] = []
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/codesign" if name == "codesign" else None)
+
+    class _Proc:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    monkeypatch.setattr("subprocess.run", lambda cmd, **kw: seen_cmds.append(list(cmd)) or _Proc())
+    note = ProjectCompiler._postprocess_executable(fake_bin, "macos-arm64")
+    assert "codesign: ad-hoc signed" in note
+    assert any(cmd[-1] == str(fake_bin) and "--sign" in cmd for cmd in seen_cmds)
+
+

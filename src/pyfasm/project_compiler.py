@@ -216,7 +216,7 @@ class ProjectCompiler:
                     notes.append("codesign: bundle ad-hoc signed")
                 else:
                     notes.append(f"codesign warning: {(proc.stderr or proc.stdout).strip()}")
-            elif codesign and norm_target == "macos" and exe_path.is_file():
+            elif codesign and os_family == "macos" and exe_path.is_file():
                 proc = subprocess.run(
                     [codesign, "--force", "--sign", "-", str(exe_path)],
                     capture_output=True,
@@ -462,9 +462,11 @@ class ProjectCompiler:
                 )
 
             out_exe.write_bytes(bin_bytes)
-            self._postprocess_executable(out_exe, norm_target)
             rt_dir = out_exe.parent / "_runtime"
             self._stage_runtime(plan, python_lib=python_lib, runtime_dir=rt_dir, include_stdlib=include_stdlib, target=os_family)
+            post = self._postprocess_executable(out_exe, norm_target)
+            if post:
+                log_parts.append(post)
             return CompileProjectResult(
                 success=True,
                 output_path=str(out_exe),
