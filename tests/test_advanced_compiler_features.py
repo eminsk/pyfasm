@@ -527,3 +527,34 @@ async def coro(val):
     assert any(cmd[-1] == str(fake_bin) and "--sign" in cmd for cmd in seen_cmds)
 
 
+
+
+def test_aarch64_import_module_fromlist_increfs_item_not_tuple():
+    """ImportModule with from_list must incref the item string in x0 before moving to x2 for PyTuple_SetItem."""
+    from pyfasm import ir
+    from pyfasm.aarch64_backend import AArch64Backend
+
+    prog = ir.lower_project_to_ir_program(
+        [("__main__", "from pathlib import Path\nprint(Path('.').name)\n", "im_test.py", False)],
+        entry_module="__main__",
+    )
+    backend = AArch64Backend("macos-arm64")
+    _macho, asm_text = backend.generate_macos_arm64_macho(prog)
+
+    fn_start = asm_text.index("_pyfasm_fn___init_module__:")
+    fn_end = asm_text.index("_pyfasm_fn_end___init_module__:", fn_start)
+    init_asm = asm_text[fn_start:fn_end].splitlines()
+
+    found_checked = False
+    for idx, line in enumerate(init_asm):
+        if "ldr x16, [x16, #544]" in line:  # PyTuple_SetItem
+            window = "\n".join(init_asm[max(0, idx - 12) : idx])
+            assert "bl _pyfasm_xincref" in window, window
+            assert "mov x2, x0" in window, window
+            assert "mov w2," not in window and "ldr x2, [x2" not in window, window
+            xinc_idx = max(j for j in range(max(0, idx - 12), idx) if "bl _pyfasm_xincref" in init_asm[j])
+            pre_xinc = "\n".join(init_asm[max(0, xinc_idx - 12) : xinc_idx])
+            assert "adrp x2, _pyco_s_" not in pre_xinc, pre_xinc
+            assert "_pyco_s_" in pre_xinc, pre_xinc
+            found_checked = True
+    assert found_checked, "Expected PyTuple_SetItem sequence for from_list in __init_module__"

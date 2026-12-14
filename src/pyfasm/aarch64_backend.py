@@ -1479,12 +1479,26 @@ class AArch64Backend:
                 self._call_pyapi("PyTuple_New")
                 asm.cbz(0, err_target)
                 asm.str(0, _FP, self._fetch_scratch_off + 8)
+                fromlist_err = f".im_fl_err_{asm.next_uid()}"
+                fromlist_ok = f".im_fl_ok_{asm.next_uid()}"
                 for idx, nm in enumerate(inst.from_list):
-                    self._emit_load_cstr_pystr(2, asm.cstr(nm), err_target)
+                    self._emit_load_cstr_pystr(0, asm.cstr(nm), fromlist_err)
                     asm.bl("_pyfasm_xincref")
+                    asm.mov(2, 0)
                     asm.ldr(0, _FP, self._fetch_scratch_off + 8)
                     asm.mov_imm64(1, idx)
                     self._call_pyapi("PyTuple_SetItem")
+                    asm.cmp32_imm(0, 0)
+                    set_ok = f".im_set_ok_{asm.next_uid()}"
+                    asm.b_cond("ge", set_ok)
+                    asm.b(fromlist_err)
+                    asm.label(set_ok)
+                asm.b(fromlist_ok)
+                asm.label(fromlist_err)
+                asm.ldr(0, _FP, self._fetch_scratch_off + 8)
+                asm.bl("_pyfasm_xdecref")
+                asm.b(err_target)
+                asm.label(fromlist_ok)
                 asm.ldr(2, _FP, self._fetch_scratch_off + 8)
             else:
                 asm.str(0, _FP, self._fetch_scratch_off)

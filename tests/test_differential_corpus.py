@@ -842,6 +842,37 @@ if __name__ == "__main__":
     )
     assert ok, log
     res = _run_bin(bin_mt)
+    if res.returncode != 0 and sys.platform == "darwin":
+        import glob, shutil, time
+        time.sleep(2.5)
+        diag_parts = [f"rc={res.returncode}", f"stdout={res.stdout!r}", f"stderr={res.stderr!r}"]
+        lldb_bin = shutil.which("lldb")
+        if lldb_bin:
+            try:
+                lres = subprocess.run(
+                    [lldb_bin, "--batch", "-o", "run", "-k", "thread backtrace all", "-k", "register read", "--", str(bin_mt)],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                diag_parts.append("=== LLDB ===\n" + (lres.stdout or "")[-4000:] + "\n" + (lres.stderr or "")[-1000:])
+            except Exception as lexc:
+                diag_parts.append(f"=== LLDB ERR === {lexc}")
+        ips_files = sorted(
+            glob.glob(str(Path.home() / "Library/Logs/DiagnosticReports/*mt_stress*"))
+            + glob.glob("/Library/Logs/DiagnosticReports/*mt_stress*")
+            + glob.glob(str(Path.home() / "Library/Logs/DiagnosticReports/*.ips"))[-3:],
+            key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0,
+            reverse=True,
+        )
+        for ip in ips_files[:2]:
+            try:
+                txt = Path(ip).read_text(encoding="utf-8", errors="replace")
+                diag_parts.append(f"=== CRASH REPORT {ip} ===\n" + txt[:6000])
+            except Exception as iexc:
+                diag_parts.append(f"=== CRASH REPORT ERR {ip} === {iexc}")
+        assert False, "\n".join(diag_parts)
     assert res.returncode == 0, res.stderr
     assert res.stdout == py_res.stdout
 
