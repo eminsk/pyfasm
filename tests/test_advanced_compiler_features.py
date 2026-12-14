@@ -558,3 +558,33 @@ def test_aarch64_import_module_fromlist_increfs_item_not_tuple():
             assert "_pyco_s_" in pre_xinc, pre_xinc
             found_checked = True
     assert found_checked, "Expected PyTuple_SetItem sequence for from_list in __init_module__"
+
+
+def test_aarch64_assign_pyobj_stores_before_xdecref():
+    """_assign_pyobj must store new PYOBJ before calling _pyfasm_xdecref so C deallocators cannot clobber volatile regs."""
+    from pyfasm import ir
+    from pyfasm.aarch64_backend import AArch64Backend
+
+    src = """
+def f(items):
+    for it in items:
+        x = it.upper()
+    return 0
+"""
+    prog = ir.lower_project_to_ir_program([("__main__", src, "ap_test.py", False)], entry_module="__main__")
+    backend = AArch64Backend("macos-arm64")
+    _macho, asm_text = backend.generate_macos_arm64_macho(prog)
+
+    fn_start = asm_text.index("_pyfasm_fn_fn_f:")
+    fn_end = asm_text.index("_pyfasm_fn_end_fn_f:", fn_start)
+    fn_lines = asm_text[fn_start:fn_end].splitlines()
+
+    saw_assign = False
+    for idx, line in enumerate(fn_lines):
+        if line.strip().startswith("mov x11, x0"):
+            nxt = [ln.strip() for ln in fn_lines[idx + 1 : idx + 5]]
+            assert nxt[0].startswith("ldr x0, [x29, #"), nxt
+            assert nxt[1].startswith("str x11, [x29, #"), nxt
+            assert nxt[2] == "bl _pyfasm_xdecref", nxt
+            saw_assign = True
+    assert saw_assign

@@ -925,8 +925,8 @@ class AArch64Backend:
         if src_reg != _SCR2:
             self._asm.mov(_SCR2, src_reg)
         self._asm.ldr(0, _FP, off)
-        self._asm.bl("_pyfasm_xdecref")
         self._asm.str(_SCR2, _FP, off)
+        self._asm.bl("_pyfasm_xdecref")
 
     def _emit_load_cstr_pystr(self, dst_reg: int, cstr_lbl: str, err_target: str) -> None:
         slot_lbl = self._pystr_slot(cstr_lbl)
