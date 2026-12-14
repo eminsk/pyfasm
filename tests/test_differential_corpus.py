@@ -844,34 +844,50 @@ if __name__ == "__main__":
     res = _run_bin(bin_mt)
     if res.returncode != 0 and sys.platform == "darwin":
         import glob, shutil, time
-        time.sleep(2.5)
+        time.sleep(1.5)
         diag_parts = [f"rc={res.returncode}", f"stdout={res.stdout!r}", f"stderr={res.stderr!r}"]
+        probes = {
+            "probe_lock": "import threading\nprint('L0', threading.Lock, flush=True)\nl = threading.Lock()\nprint('L1', type(l), flush=True)\n",
+            "probe_thread_nop": "import threading\ndef w():\n    print('W0', flush=True)\nt = threading.Thread(target=w)\nt.start()\nt.join()\nprint('DONE', flush=True)\n",
+            "probe_worker_direct": "import threading\ndef worker(tid: int, lock: threading.Lock, acc: list[int]) -> None:\n    local_sum = 0\n    for j in range(1, 2001):\n        local_sum += (j * (tid + 1)) % 97\n    with lock:\n        acc[0] += local_sum\nlock = threading.Lock()\nacc = [0]\nworker(0, lock, acc)\nprint('WD', acc[0], flush=True)\n",
+            "probe_mt_trace": "import threading\ndef worker(tid: int, lock: threading.Lock, acc: list[int]) -> None:\n    print('W_ENTER', tid, flush=True)\n    local_sum = 0\n    for j in range(1, 2001):\n        local_sum += (j * (tid + 1)) % 97\n    with lock:\n        acc[0] += local_sum\n    print('W_EXIT', tid, flush=True)\ndef main() -> int:\n    print('S0', flush=True)\n    lock = threading.Lock()\n    print('S1', flush=True)\n    acc = [0]\n    threads = [threading.Thread(target=worker, args=(t, lock, acc)) for t in range(8)]\n    print('S2', len(threads), flush=True)\n    for th in threads:\n        th.start()\n    print('S3', flush=True)\n    for th in threads:\n        th.join()\n    print('S4', acc[0], flush=True)\n    return 0\nif __name__ == '__main__':\n    main()\n",
+        }
+        for pname, psrc in probes.items():
+            pfile = tmp_path / f"{pname}.py"
+            pfile.write_text(psrc, encoding="utf-8")
+            pok, pbin, plog = compiler.compile_file(
+                str(pfile),
+                output_binary=str(tmp_path / f"{pname}_dist" / pname),
+                target=target,
+                profile="compiled-python",
+                include_stdlib=True,
+                compile_third_party=False,
+            )
+            if pok:
+                pres = _run_bin(pbin)
+                diag_parts.append(f"[{pname}] rc={pres.returncode} out={pres.stdout!r} err={pres.stderr!r}")
+            else:
+                diag_parts.append(f"[{pname}] COMPILE FAIL: {plog[-400:]}")
         lldb_bin = shutil.which("lldb")
         if lldb_bin:
             try:
                 lres = subprocess.run(
-                    [lldb_bin, "--batch", "-o", "run", "-k", "thread backtrace all", "-k", "register read", "--", str(bin_mt)],
+                    [
+                        lldb_bin, "--batch", "-o", "run",
+                        "-k", "thread backtrace all",
+                        "-k", "register read",
+                        "-k", "disassemble -n _PyObject_MakeTpCall",
+                        "-k", "memory read -f x -s 8 -c 8 $x0",
+                        "--", str(bin_mt),
+                    ],
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
-                    timeout=15,
+                    timeout=20,
                 )
-                diag_parts.append("=== LLDB ===\n" + (lres.stdout or "")[-4000:] + "\n" + (lres.stderr or "")[-1000:])
+                diag_parts.append("=== LLDB ===\n" + (lres.stdout or "")[-5000:] + "\n" + (lres.stderr or "")[-1000:])
             except Exception as lexc:
                 diag_parts.append(f"=== LLDB ERR === {lexc}")
-        ips_files = sorted(
-            glob.glob(str(Path.home() / "Library/Logs/DiagnosticReports/*mt_stress*"))
-            + glob.glob("/Library/Logs/DiagnosticReports/*mt_stress*")
-            + glob.glob(str(Path.home() / "Library/Logs/DiagnosticReports/*.ips"))[-3:],
-            key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0,
-            reverse=True,
-        )
-        for ip in ips_files[:2]:
-            try:
-                txt = Path(ip).read_text(encoding="utf-8", errors="replace")
-                diag_parts.append(f"=== CRASH REPORT {ip} ===\n" + txt[:6000])
-            except Exception as iexc:
-                diag_parts.append(f"=== CRASH REPORT ERR {ip} === {iexc}")
         assert False, "\n".join(diag_parts)
     assert res.returncode == 0, res.stderr
     assert res.stdout == py_res.stdout
