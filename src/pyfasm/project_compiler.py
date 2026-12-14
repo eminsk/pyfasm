@@ -193,9 +193,19 @@ class ProjectCompiler:
                 os.chmod(exe_path, mode | 0o755)
             except OSError:
                 pass
-        if norm_target == "macos" and sys.platform == "darwin" and exe_path.is_file():
+        if sys.platform == "darwin" and os_family == "macos":
             codesign = shutil.which("codesign")
-            if codesign:
+            if codesign and exe_path.is_dir() and exe_path.suffix.lower() == ".app":
+                proc = subprocess.run(
+                    [codesign, "--force", "--deep", "--sign", "-", str(exe_path)],
+                    capture_output=True,
+                    text=True,
+                )
+                if proc.returncode == 0:
+                    notes.append("codesign: bundle ad-hoc signed")
+                else:
+                    notes.append(f"codesign warning: {(proc.stderr or proc.stdout).strip()}")
+            elif codesign and norm_target == "macos" and exe_path.is_file():
                 proc = subprocess.run(
                     [codesign, "--force", "--sign", "-", str(exe_path)],
                     capture_output=True,
@@ -337,6 +347,8 @@ class ProjectCompiler:
         else:
             out_exe = (proj_root / "dist" / default_name).resolve()
         is_app_bundle = os_family == "macos" and (app_bundle or out_exe.suffix.lower() == ".app")
+        if is_app_bundle and out_exe.suffix.lower() != ".app":
+            out_exe = Path(f"{out_exe}.app")
 
         analyzer = ProjectDependencyAnalyzer(
             python_executable=python_executable,
@@ -421,6 +433,9 @@ class ProjectCompiler:
                         runtime_src_dir=rt_stage if rt_stage.is_dir() else None,
                         icon_path=Path(icon_path) if icon_path else None,
                     )
+                post = self._postprocess_executable(out_exe, norm_target)
+                if post:
+                    log_parts.append(post)
                 return CompileProjectResult(
                     success=True,
                     output_path=str(out_exe),

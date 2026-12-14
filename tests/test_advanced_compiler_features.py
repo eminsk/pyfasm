@@ -328,6 +328,17 @@ def test_aarch64_elf_macho_universal_and_app_bundle(tmp_path: Path):
     plist = plistlib.loads((app_dir / "Contents" / "Info.plist").read_bytes())
     assert plist["CFBundleExecutable"] == "TestApp"
 
+    # Also verify ProjectCompiler appends .app automatically when app_bundle=True and output has no .app suffix
+    proj_arm = tmp_path / "arm_proj"
+    proj_arm.mkdir()
+    (proj_arm / "main.py").write_text("print(42)\n", encoding="utf-8")
+    res_app = ProjectCompiler().compile_project(
+        proj_arm, output_binary=tmp_path / "OutApp", target="macos-arm64", include_stdlib=False, app_bundle=True
+    )
+    assert res_app.success, res_app.log
+    assert Path(res_app.output_path).name == "OutApp.app"
+    assert (Path(res_app.output_path) / "Contents" / "Info.plist").is_file()
+
 
 @pytest.mark.skipif(sys.platform != "win32", reason="PE64 pure-fasmg execution runs on Windows x64")
 def test_pure_fasmg_zero_runtime_and_traps(tmp_path: Path):
