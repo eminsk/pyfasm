@@ -4811,15 +4811,22 @@ class AArch64Backend:
         asm.b(".boot_py_ready")
 
         asm.label(".boot_cpython")
-        # Probe staged <rt_dir>lib/pythonX.Y/os.py before Py_InitializeEx (or host python_lib home)
-        m_ver = re.search(r"python(\d+)\.(\d+)", python_lib.name)
-        ver_tag = f"python{m_ver.group(1)}.{m_ver.group(2)}" if m_ver else f"python{sys.version_info.major}.{sys.version_info.minor}"
+        # Probe staged <rt_dir>lib/pythonX.Y[t]/os.py before Py_InitializeEx (or host python_lib home)
+        m_ver = re.search(r"python(\d+)\.(\d+)(t?)", python_lib.name)
+        ver_base = f"python{m_ver.group(1)}.{m_ver.group(2)}" if m_ver else f"python{sys.version_info.major}.{sys.version_info.minor}"
         if python_lib.parent.name in ("lib", "lib64", "bin"):
             py_home_path = python_lib.parent.parent
         elif python_lib.parent.parent.name in ("lib", "lib64"):
             py_home_path = python_lib.parent.parent.parent
         else:
             py_home_path = python_lib.parent
+        ver_t = f"{ver_base}t" if (m_ver and m_ver.group(3)) or python_lib.stem.endswith("t") else ver_base
+        if ver_t != ver_base and (py_home_path / "lib" / ver_t / "os.py").is_file():
+            ver_tag = ver_t
+        elif (py_home_path / "lib" / ver_base / "os.py").is_file():
+            ver_tag = ver_base
+        else:
+            ver_tag = ver_t
         py_home_str = str(py_home_path).replace("\\", "/")
         os_rel_c = asm.cstr(f"lib/{ver_tag}/os.py")
         py_home_c = asm.cstr(py_home_str)

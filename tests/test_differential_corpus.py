@@ -805,7 +805,7 @@ def test_multithread_compiled_python_concurrency(tmp_path: Path):
         '''
 import threading
 
-def worker(tid: int, lock: threading.Lock, acc: list[int]) -> None:
+def worker(tid: int, lock: threading.Lock, acc: list) -> None:
     local_sum = 0
     for j in range(1, 2001):
         local_sum += (j * (tid + 1)) % 97

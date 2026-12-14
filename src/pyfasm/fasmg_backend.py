@@ -7445,14 +7445,21 @@ class FasmgPythonBackend:
         access_slot: str,
     ) -> List[str]:
         """Configure PYTHONHOME from staged `_runtime/lib/pythonX.Y` (or host fallback) before `Py_InitializeEx`."""
-        m_ver = re.search(r"python(\d+)\.(\d+)", py_lib.name)
-        ver_tag = f"python{m_ver.group(1)}.{m_ver.group(2)}" if m_ver else f"python{sys.version_info.major}.{sys.version_info.minor}"
+        m_ver = re.search(r"python(\d+)\.(\d+)(t?)", py_lib.name)
+        ver_base = f"python{m_ver.group(1)}.{m_ver.group(2)}" if m_ver else f"python{sys.version_info.major}.{sys.version_info.minor}"
         if py_lib.parent.name in ("lib", "lib64", "bin"):
             py_home_path = py_lib.parent.parent
         elif py_lib.parent.parent.name in ("lib", "lib64"):
             py_home_path = py_lib.parent.parent.parent
         else:
             py_home_path = py_lib.parent
+        ver_t = f"{ver_base}t" if (m_ver and m_ver.group(3)) or py_lib.stem.endswith("t") else ver_base
+        if ver_t != ver_base and (py_home_path / "lib" / ver_t / "os.py").is_file():
+            ver_tag = ver_t
+        elif (py_home_path / "lib" / ver_base / "os.py").is_file():
+            ver_tag = ver_base
+        else:
+            ver_tag = ver_t
         py_home_str = str(py_home_path).replace("\\", "/")
         env_pyhome_c = self._cstr("PYTHONHOME")
         env_utf8_c = self._cstr("PYTHONUTF8")
