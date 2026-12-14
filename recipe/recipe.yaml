@@ -1,6 +1,6 @@
 context:
   name: pyfasm64
-  version: "2.6.0"
+  version: "2.7.0"
 
 package:
   name: ${{ name }}
@@ -39,16 +39,16 @@ tests:
       - pyfasm --version
 
 about:
-  homepage: https://eminsk.github.io/#pyfasm
+  homepage: https://eminsk.github.io/pyfasm64.html
   repository: https://github.com/eminsk/pyfasm
   documentation: https://github.com/eminsk/pyfasm#readme
   license: MIT
   license_file: LICENSE
-  summary: Python-to-x86-64 FASM compiler and project bundler for a checked native subset
+  summary: Dual-ABI Python-to-FASM native AOT compiler and project bundler (compiled-python, pure-fasmg, pure)
   description: |
-    PyFASM64 compiles a documented subset of Python source into x86-64 Flat Assembler
-    (FASM) binaries and bundles multi-module projects. Native compilation and the
-    Windows CPython runtime-bundle mode have separate compatibility boundaries.
+    PyFASM64 compiles Python projects and third-party libraries to native
+    PE64, ELF64, and Mach-O executables via Dual-ABI SSA/CFG IR + fasmg +
+    AArch64Backend across CPython 3.8-3.16, No-GIL 3.13t-3.16t, and PyPy 3.8-3.12.
 
 extra:
   recipe-maintainers:

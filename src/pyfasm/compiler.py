@@ -2,6 +2,7 @@
 Compiler API orchestrating parsing, multi-module dependency resolution, code generation, and FASM assembly.
 """
 from __future__ import annotations
+import ast
 import os
 import sys
 import shutil
@@ -10,8 +11,11 @@ from pathlib import Path
 from typing import Tuple, Optional, List, Dict, Any
 from pyfasm.ast_parser import AstAnalyzer, ParsedModule
 from pyfasm.codegen_x64 import X64CodeGen
-from pyfasm.diagnostics import DiagnosticReport, PyFasmCompileError, VALID_TARGETS, format_fasm_error
+from pyfasm.diagnostics import DiagnosticReport, PyFasmCompileError, VALID_TARGETS, format_fasm_error, extract_source_line
 from pyfasm.fasm_runner import FasmRunner
+from pyfasm.runtime_callback_checks import VALID_CALLBACK_POLICIES
+
+VALID_PROFILES: Tuple[str, ...] = ("pure", "pure-fasmg", "compiled-python")
 
 
 class PyFasmCompiler:
@@ -40,16 +44,48 @@ class PyFasmCompiler:
     def _prepare_compile_inputs(
         source_path: str,
         target: str,
+        profile: str = "pure",
+        callback_policy: str = "terminal",
     ) -> Tuple[DiagnosticReport, Optional[Path], Optional[Path], str]:
         report = DiagnosticReport()
-        t_low = (target or "").lower()
-        if t_low not in VALID_TARGETS:
+        prof = (profile or "pure").strip().lower()
+        if prof not in VALID_PROFILES:
             report.add_error(
                 "E1003",
-                f"Unsupported compilation target '{target}'.",
-                hint=f"Choose one of the supported targets: {', '.join(VALID_TARGETS)}.",
+                f"Unsupported compilation profile '{profile}'.",
+                hint=f"Choose one of the supported profiles: {', '.join(VALID_PROFILES)}.",
             )
             return report, None, None, ""
+        pol = (callback_policy or "terminal").strip().lower()
+        if pol not in VALID_CALLBACK_POLICIES:
+            report.add_error(
+                "E1003",
+                f"Unsupported callback policy '{callback_policy}'.",
+                hint=f"Choose one of the supported policies: {', '.join(VALID_CALLBACK_POLICIES)}.",
+            )
+            return report, None, None, ""
+
+        t_low = (target or "").lower()
+        if prof == "pure":
+            if t_low not in VALID_TARGETS:
+                report.add_error(
+                    "E1003",
+                    f"Unsupported compilation target '{target}'.",
+                    hint=f"Choose one of the supported targets: {', '.join(VALID_TARGETS)}.",
+                )
+                return report, None, None, ""
+        else:
+            from pyfasm.fasmg_backend import normalize_backend_target
+
+            try:
+                normalize_backend_target(target)
+            except ValueError:
+                report.add_error(
+                    "E1003",
+                    f"Unsupported compilation target '{target}' for profile '{prof}'.",
+                    hint="Choose win64, linux, linux-arm64, macos, macos-arm64, macos-universal, or apple.",
+                )
+                return report, None, None, ""
 
         src = Path(source_path).resolve()
         if not src.exists():
@@ -85,6 +121,53 @@ class PyFasmCompiler:
 
         return report, src, src.parent, src.stem
 
+    @staticmethod
+    def _syntax_error_diagnostic(exc: SyntaxError, source_code: str, fallback_path: str) -> None:
+        return None
+
+    @staticmethod
+    def _add_syntax_error(report: DiagnosticReport, exc: SyntaxError, source_code: str, fallback_path: str) -> None:
+        fpath = exc.filename or fallback_path
+        src_line = extract_source_line(fpath, exc.lineno, {fpath: source_code})
+        report.add_error(
+            "E1001",
+            f"Python syntax error: {exc.msg}",
+            file_path=str(fpath),
+            lineno=exc.lineno,
+            col_offset=exc.offset,
+            source_line=src_line,
+            hint="Fix the Python syntax error before compiling.",
+        )
+
+    @staticmethod
+    def _emit_ir_asm_for_sources(
+        module_sources: List[Tuple[str, str, str, bool]],
+        entry_module: str,
+        target: str,
+        gui: Optional[bool] = None,
+    ) -> str:
+        from pyfasm.ir import lower_project_to_ir_program
+        from pyfasm.fasmg_backend import (
+            FasmgPythonBackend,
+            is_arm64_target,
+            normalize_backend_target,
+        )
+
+        norm_target = normalize_backend_target(target)
+        prog = lower_project_to_ir_program(module_sources, entry_module=entry_module, optimize=True)
+        if is_arm64_target(norm_target):
+            from pyfasm.aarch64_backend import AArch64Backend
+
+            a64_t = "linux-arm64" if norm_target == "linux-arm64" else "macos-arm64"
+            backend = AArch64Backend(target=a64_t)
+            if a64_t == "linux-arm64":
+                _, listing = backend.generate_linux_arm64_elf(prog)
+            else:
+                _, listing = backend.generate_macos_arm64_macho(prog)
+            return listing
+        backend = FasmgPythonBackend(target=norm_target)
+        return backend.generate_program_exe(prog, target=norm_target, gui=bool(gui))
+
     def compile_source_to_asm(
         self,
         source_code: str,
@@ -94,17 +177,75 @@ class PyFasmCompiler:
         strict: bool = False,
         gui: Optional[bool] = None,
         py_version: Optional[str | Tuple[int, int]] = None,
+        profile: str = "pure",
+        callback_policy: str = "terminal",
     ) -> str:
-        """Parses Python source code and returns complete FASM x64 assembly."""
+        """Parses Python source code and returns complete FASM assembly (or AArch64 listing)."""
         report = DiagnosticReport()
         self.last_diagnostics = report
-        if (target or "").lower() not in VALID_TARGETS:
+        prof = (profile or "pure").strip().lower()
+        pol = (callback_policy or "terminal").strip().lower()
+        if prof not in VALID_PROFILES:
             report.add_error(
                 "E1003",
-                f"Unsupported compilation target '{target}'.",
-                hint=f"Choose one of the supported targets: {', '.join(VALID_TARGETS)}.",
+                f"Unsupported compilation profile '{profile}'.",
+                hint=f"Choose one of the supported profiles: {', '.join(VALID_PROFILES)}.",
             )
             raise PyFasmCompileError(report)
+        if pol not in VALID_CALLBACK_POLICIES:
+            report.add_error(
+                "E1003",
+                f"Unsupported callback policy '{callback_policy}'.",
+                hint=f"Choose one of the supported policies: {', '.join(VALID_CALLBACK_POLICIES)}.",
+            )
+            raise PyFasmCompileError(report)
+
+        if prof == "pure":
+            if (target or "").lower() not in VALID_TARGETS:
+                report.add_error(
+                    "E1003",
+                    f"Unsupported compilation target '{target}'.",
+                    hint=f"Choose one of the supported targets: {', '.join(VALID_TARGETS)}.",
+                )
+                raise PyFasmCompileError(report)
+        else:
+            from pyfasm.fasmg_backend import normalize_backend_target, target_os_family
+
+            try:
+                norm_target = normalize_backend_target(target)
+            except ValueError as exc:
+                report.add_error("E1003", str(exc))
+                raise PyFasmCompileError(report)
+
+            if prof == "pure-fasmg":
+                from pyfasm.pure_fasmg_backend import PureFasmgBackend
+
+                try:
+                    art = PureFasmgBackend(target=target_os_family(norm_target)).generate_pure_exe(
+                        source_code, source_path="<source>.py"
+                    )
+                    return art.asm_code
+                except SyntaxError as exc:
+                    self._add_syntax_error(report, exc, source_code, "<source>.py")
+                    raise PyFasmCompileError(report) from exc
+                except Exception as exc:
+                    report.add_error("E2001", str(exc), file_path="<source>.py")
+                    raise PyFasmCompileError(report) from exc
+
+            # prof == "compiled-python"
+            try:
+                return self._emit_ir_asm_for_sources(
+                    [("__main__", source_code, "<source>.py", False)],
+                    entry_module="__main__",
+                    target=norm_target,
+                    gui=gui,
+                )
+            except SyntaxError as exc:
+                self._add_syntax_error(report, exc, source_code, "<source>.py")
+                raise PyFasmCompileError(report) from exc
+            except Exception as exc:
+                report.add_error("E2001", str(exc), file_path="<source>.py")
+                raise PyFasmCompileError(report) from exc
 
         target_ver = self.py_version
         target_micro = self.py_micro
@@ -138,6 +279,7 @@ class PyFasmCompiler:
             icon_path=icon_path,
             py_version=target_ver,
             py_micro=target_micro,
+            callback_policy=pol,
         )
         asm_out = codegen.generate()
         report.extend(codegen.diagnostics)
@@ -158,6 +300,7 @@ class PyFasmCompiler:
         emit_full_asm: bool = False,
         gui: Optional[bool] = None,
         py_version: Optional[str | Tuple[int, int]] = None,
+        callback_policy: str = "terminal",
     ) -> Tuple[Optional[ParsedModule], Optional[Dict[str, Any]], str]:
         target_ver = self.py_version
         target_micro = self.py_micro
@@ -188,6 +331,7 @@ class PyFasmCompiler:
             icon_path=icon_path,
             py_version=target_ver,
             py_micro=target_micro,
+            callback_policy=callback_policy,
         )
         modular_files = codegen.generate_modular()
         if emit_full_asm:
@@ -196,6 +340,28 @@ class PyFasmCompiler:
 
         return parsed_mod, modular_files, asm_code
 
+    def _collect_project_ir_sources(self, src_file: Path, project_dir: Path, source_is_dir: bool) -> List[Tuple[str, str, str, bool]]:
+        entry_code = src_file.read_text(encoding="utf-8")
+        modules: List[Tuple[str, str, str, bool]] = [("__main__", entry_code, str(src_file), False)]
+        if not source_is_dir:
+            return modules
+        skip_dirs = {"__pycache__", ".git", ".venv", "venv", "asm", "_runtime", "build", "dist", ".pytest_cache"}
+        for py_path in sorted(project_dir.rglob("*.py")):
+            if py_path.resolve() == src_file.resolve():
+                continue
+            rel = py_path.relative_to(project_dir)
+            if any(part in skip_dirs for part in rel.parts[:-1]):
+                continue
+            is_pkg = rel.name == "__init__.py"
+            parts = list(rel.with_suffix("").parts)
+            if is_pkg:
+                parts = parts[:-1]
+            if not parts:
+                continue
+            mod_name = ".".join(parts)
+            modules.append((mod_name, py_path.read_text(encoding="utf-8"), str(py_path), is_pkg))
+        return modules
+
     def check_file(
         self,
         source_path: str,
@@ -203,26 +369,170 @@ class PyFasmCompiler:
         strict: bool = False,
         gui: Optional[bool] = None,
         py_version: Optional[str | Tuple[int, int]] = None,
+        profile: str = "pure",
+        callback_policy: str = "terminal",
     ) -> Tuple[bool, DiagnosticReport]:
-        """Runs parsing, semantic validation, and x64 codegen checks without assembling."""
-        report, src_file, project_dir, _ = self._prepare_compile_inputs(source_path, target)
+        """Validate Python syntax, semantics, and backend lowering without assembling."""
+        report, src_file, project_dir, _ = self._prepare_compile_inputs(
+            source_path, target, profile=profile, callback_policy=callback_policy
+        )
         self.last_diagnostics = report
         if report.has_errors or src_file is None or project_dir is None:
             return False, report
 
-        self._run_frontend_and_codegen(
-            src_file,
-            project_dir,
-            target,
-            None,
-            report,
-            emit_full_asm=False,
-            gui=gui,
-            py_version=py_version,
-        )
+        prof = (profile or "pure").strip().lower()
+        if prof == "pure":
+            self._run_frontend_and_codegen(
+                src_file,
+                project_dir,
+                target,
+                None,
+                report,
+                emit_full_asm=False,
+                gui=gui,
+                py_version=py_version,
+                callback_policy=callback_policy,
+            )
+        elif prof == "pure-fasmg":
+            from pyfasm.fasmg_backend import target_os_family
+            from pyfasm.pure_fasmg_backend import PureFasmgBackend
+
+            code = src_file.read_text(encoding="utf-8")
+            try:
+                ast.parse(code, filename=str(src_file))
+                PureFasmgBackend(target=target_os_family(target)).generate_pure_exe(
+                    code, source_path=str(src_file)
+                )
+            except SyntaxError as exc:
+                self._add_syntax_error(report, exc, code, str(src_file))
+            except Exception as exc:
+                report.add_error("E2001", str(exc), file_path=str(src_file))
+        else:
+            from pyfasm.ir import lower_project_to_ir_program
+
+            source_is_dir = Path(source_path).resolve().is_dir()
+            mod_sources = self._collect_project_ir_sources(src_file, project_dir, source_is_dir)
+            for _mname, code, fpath, _is_pkg in mod_sources:
+                try:
+                    ast.parse(code, filename=fpath)
+                except SyntaxError as exc:
+                    self._add_syntax_error(report, exc, code, fpath)
+            if not report.has_errors:
+                try:
+                    lower_project_to_ir_program(mod_sources, entry_module="__main__", optimize=True)
+                except Exception as exc:
+                    report.add_error("E2001", str(exc), file_path=str(src_file))
+
         if strict:
             report.promote_warnings_to_errors()
         return (not report.has_errors), report
+
+    def emit_asm_file(
+        self,
+        source_path: str,
+        target: str = "win64",
+        icon_path: Optional[str] = None,
+        strict: bool = False,
+        gui: Optional[bool] = None,
+        py_version: Optional[str | Tuple[int, int]] = None,
+        profile: str = "pure",
+        callback_policy: str = "terminal",
+    ) -> Tuple[bool, str, DiagnosticReport]:
+        """Generate assembly output for ``pure``, ``pure-fasmg``, or ``compiled-python``."""
+        report, src_file, project_dir, _ = self._prepare_compile_inputs(
+            source_path, target, profile=profile, callback_policy=callback_policy
+        )
+        self.last_diagnostics = report
+        if report.has_errors or src_file is None or project_dir is None:
+            return False, "", report
+
+        prof = (profile or "pure").strip().lower()
+        pol = (callback_policy or "terminal").strip().lower()
+        asm_code = ""
+        if prof == "pure":
+            _pm, _mf, asm_code = self._run_frontend_and_codegen(
+                src_file,
+                project_dir,
+                target,
+                icon_path,
+                report,
+                emit_full_asm=True,
+                gui=gui,
+                py_version=py_version,
+                callback_policy=pol,
+            )
+        elif prof == "pure-fasmg":
+            from pyfasm.fasmg_backend import target_os_family
+            from pyfasm.pure_fasmg_backend import PureFasmgBackend
+
+            code = src_file.read_text(encoding="utf-8")
+            try:
+                ast.parse(code, filename=str(src_file))
+                asm_code = PureFasmgBackend(target=target_os_family(target)).generate_pure_exe(
+                    code, source_path=str(src_file)
+                ).asm_code
+            except SyntaxError as exc:
+                self._add_syntax_error(report, exc, code, str(src_file))
+            except Exception as exc:
+                report.add_error("E2001", str(exc), file_path=str(src_file))
+        else:
+            source_is_dir = Path(source_path).resolve().is_dir()
+            mod_sources = self._collect_project_ir_sources(src_file, project_dir, source_is_dir)
+            for _mname, code, fpath, _is_pkg in mod_sources:
+                try:
+                    ast.parse(code, filename=fpath)
+                except SyntaxError as exc:
+                    self._add_syntax_error(report, exc, code, fpath)
+            if not report.has_errors:
+                try:
+                    asm_code = self._emit_ir_asm_for_sources(
+                        mod_sources, entry_module="__main__", target=target, gui=gui
+                    )
+                except Exception as exc:
+                    report.add_error("E2001", str(exc), file_path=str(src_file))
+
+        if strict:
+            report.promote_warnings_to_errors()
+        return (not report.has_errors), (asm_code if not report.has_errors else ""), report
+
+    def compile_project_fasmg(
+        self,
+        source_path: str,
+        output_binary: Optional[str] = None,
+        gui: Optional[bool] = None,
+        keep_asm: bool = False,
+        onefile: bool = False,
+        python_executable: Optional[str] = None,
+        include_stdlib: bool = True,
+        compile_third_party: bool = True,
+        icon_path: Optional[str] = None,
+        target: str = "win64",
+        app_bundle: bool = False,
+    ) -> Tuple[bool, str, str]:
+        """Compile a full Python project + packages via Dual-ABI IR + `fasmg` CPython C-ABI."""
+        from pyfasm.project_compiler import ProjectCompiler
+
+        pc = ProjectCompiler(self.fasm_runner)
+        res = pc.compile_project(
+            source_path=source_path,
+            output_binary=output_binary,
+            python_executable=python_executable,
+            gui=bool(gui) if gui is not None else False,
+            keep_asm=keep_asm,
+            onefile=onefile,
+            include_stdlib=include_stdlib,
+            compile_third_party=compile_third_party,
+            icon_path=icon_path,
+            target=target,
+            app_bundle=app_bundle,
+        )
+        summary = (
+            f"{res.log}\nCompiled modules: {res.compiled_module_count}, "
+            f"binary extensions: {res.extension_count}, assets: {res.asset_count}, dlls: {res.dll_count}"
+            if res.success
+            else res.log
+        )
+        return res.success, res.output_path, summary
 
     def compile_file(
         self,
@@ -235,18 +545,90 @@ class PyFasmCompiler:
         strict: bool = False,
         gui: Optional[bool] = None,
         py_version: Optional[str | Tuple[int, int]] = None,
+        profile: str = "pure",
+        onefile: bool = False,
+        python_executable: Optional[str] = None,
+        include_stdlib: bool = True,
+        compile_third_party: bool = True,
+        app_bundle: bool = False,
+        callback_policy: str = "terminal",
     ) -> Tuple[bool, str, str]:
         """
-        Compiles a Python file or entire project directory into a single standalone native binary.
-        Recursively resolves and bundles all imported local project modules into 1 file.
+        Compiles a Python file or entire project directory into a native binary.
+        Supports ``profile='pure'`` (legacy x64 subset), ``profile='pure-fasmg'``
+        (zero-runtime IR + fasmg), and ``profile='compiled-python'`` (Dual-ABI IR + CPython C-ABI).
         Returns (success: bool, output_binary_path: str, log_message: str).
         """
-        report, src_file, project_dir, default_stem = self._prepare_compile_inputs(source_path, target)
+        report, src_file, project_dir, default_stem = self._prepare_compile_inputs(
+            source_path, target, profile=profile, callback_policy=callback_policy
+        )
         self.last_diagnostics = report
         if report.has_errors or src_file is None or project_dir is None:
             return False, "", report.format_all()
 
+        prof = (profile or "pure").strip().lower()
+        pol = (callback_policy or "terminal").strip().lower()
         src = Path(source_path).resolve()
+
+        if prof == "pure-fasmg":
+            from pyfasm.fasmg_backend import target_os_family
+            from pyfasm.pure_fasmg_backend import PureFasmgBackend
+
+            os_fam = target_os_family(target)
+            ext = ".exe" if os_fam == "win64" else (".elf" if os_fam == "linux" else ".macho")
+            out_bin = (
+                Path(output_binary).resolve()
+                if output_binary
+                else ((src.parent if not src.is_dir() else src) / f"{default_stem}{ext}").resolve()
+            )
+            code = src_file.read_text(encoding="utf-8")
+            backend = PureFasmgBackend(target=os_fam)
+            try:
+                ast.parse(code, filename=str(src_file))
+                art = backend.generate_pure_exe(code, source_path=str(src_file))
+            except SyntaxError as exc:
+                self._add_syntax_error(report, exc, code, str(src_file))
+                return False, "", report.format_all()
+            except Exception as exc:
+                report.add_error("E2001", str(exc), file_path=str(src_file))
+                return False, "", report.format_all()
+            out_bin.parent.mkdir(parents=True, exist_ok=True)
+            asm_out = str(out_bin.with_suffix(".asm")) if keep_asm else None
+            ok, log = self.fasm_runner.assemble_fasmg(art.asm_code, str(out_bin), asm_file_path=asm_out, keep_asm=keep_asm)
+            if ok and os_fam != "win64":
+                try:
+                    os.chmod(out_bin, 0o755)
+                except OSError:
+                    pass
+            return ok, (str(out_bin) if ok else ""), log
+
+        if prof == "compiled-python":
+            from pyfasm.fasmg_backend import normalize_backend_target
+
+            mod_sources = self._collect_project_ir_sources(src_file, project_dir, src.is_dir())
+            for _mname, code, fpath, _is_pkg in mod_sources:
+                try:
+                    ast.parse(code, filename=fpath)
+                except SyntaxError as exc:
+                    self._add_syntax_error(report, exc, code, fpath)
+            if report.has_errors:
+                return False, "", report.format_all()
+
+            norm_target = normalize_backend_target(target)
+            return self.compile_project_fasmg(
+                source_path=source_path,
+                output_binary=output_binary,
+                gui=gui,
+                keep_asm=keep_asm,
+                onefile=onefile,
+                python_executable=python_executable,
+                include_stdlib=include_stdlib,
+                compile_third_party=compile_third_party,
+                icon_path=icon_path,
+                target=norm_target,
+                app_bundle=app_bundle,
+            )
+
         if not icon_path and project_dir:
             cand = project_dir / "icon.ico"
             if cand.exists():
@@ -261,6 +643,7 @@ class PyFasmCompiler:
             emit_full_asm=bool(export_fasm_dir),
             gui=gui,
             py_version=py_version,
+            callback_policy=pol,
         )
         if strict:
             report.promote_warnings_to_errors()

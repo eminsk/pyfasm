@@ -1,9 +1,10 @@
 # Getting Started with PyFASM64
 
-PyFASM64 compiles a checked subset of Python into x86-64 machine code using
-Flat Assembler (**FASM**). Native `compile` targets do not embed CPython;
-`bundle` mode can instead package a full Windows CPython environment behind a
-native FASM bootstrapper.
+PyFASM64 compiles Python projects into native binaries across three profiles:
+`--profile compiled-python` (Dual-ABI SSA/CFG IR + `fasmg` / `AArch64Backend` +
+CPython/PyPy/No-GIL C-ABI for full libraries such as `numpy`, `pygame`, and
+`customtkinter`), `--profile pure-fasmg` (zero-runtime standalone 3 KB checked
+x64 binaries), and `--profile pure` / `bundle` for legacy FASM 1.73 workflows.
 
 ---
 
@@ -25,23 +26,21 @@ pip install pyfasm64
 pyfasm64 --version
 ```
 
-The package can be installed on Python **3.8+**. The release workflow targets
-CPython 3.15 for the required Windows suite and CPython 3.12 for the Conda
-Linux/Intel-macOS native smoke. Other interpreters and free-threaded builds
-remain experimental until separately qualified.
+The package supports **CPython 3.8–3.16**, **Free-Threaded No-GIL 3.13t–3.16t**, and **PyPy 3.8–3.12** (all 18 runtimes natively verified on Windows x64; Linux/macOS targets executed in `.github/workflows/ci-cross-os.yml`).
 
 ---
 
-## 2. FASM Assembler & Environment Overrides
+## 2. FASM / `fasmg` Assemblers & Environment Overrides
 
-`pyfasm64` ships with bundled FASM binaries (`FASM.EXE`, `fasm.x64`, `fasm.darwin`) and Windows/macro `include/` headers inside the package. If you want to point PyFASM64 to a custom FASM binary or include tree, use the standard environment variables:
+`pyfasm64` bundles both FASM 1 (`FASM.EXE`, `fasm.x64`, `fasm.darwin`) and FASM 2 (`fasmg.exe`, `fasmg.x64`, `include/fasmg/`). Custom paths and persistent sharded `.obj` caching can be configured via environment variables:
 
 | Variable | Purpose |
 | :--- | :--- |
-| `PYFASM_FASM_PATH` or `FASM_PATH` | Explicit path to custom FASM executable |
-| `PYFASM_INCLUDE_PATH` | Explicit path to FASM `INCLUDE` directory |
-
-On Linux and macOS, if the bundled `include` directory lives in a read-only site-packages location, PyFASM64 automatically mirrors lowercase include symlinks into `~/.cache/pyfasm/include` so case-insensitive FASM includes resolve cleanly.
+| `PYFASM_FASM_PATH` or `FASM_PATH` | Explicit path to custom FASM 1 executable |
+| `PYFASM_FASMG_PATH` | Explicit path to custom `fasmg` executable |
+| `PYFASM_INCLUDE_PATH` / `PYFASM_FASMG_INCLUDE_PATH` | Explicit FASM 1 / `fasmg` include directory |
+| `PYFASM_OBJ_CACHE` | Persistent COFF64 shard `.obj` cache directory (set `PYFASM_NO_CACHE=1` to disable) |
+| `PYFASM_SHARD_THRESHOLD` | Function count threshold for parallel COFF64 sharding + PE64 `.pdata`/`.xdata` linking (default `1200`) |
 
 ---
 

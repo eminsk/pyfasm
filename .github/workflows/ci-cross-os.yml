@@ -1,0 +1,136 @@
+name: Cross-OS Native Smoke & Integration
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+    branches: ["main", "master"]
+  workflow_dispatch:
+
+jobs:
+  linux-x64-native:
+    name: Linux x64 ELF64 (pure + pure-fasmg + compiled-python)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Sync Python 3.12 environment
+        run: uv sync --locked --python 3.12
+
+      - name: Compile and run native ELF64 binaries (pure, pure-fasmg, compiled-python)
+        run: |
+          set -euo pipefail
+          WORK="$(mktemp -d)"
+          cat > "$WORK/math_check.py" <<'EOF'
+          def step(n: int) -> int:
+              return (-n) // 3
+
+          def main() -> int:
+              total = 0
+              for i in range(1, 10):
+                  total += step(i)
+              print(total)
+              return 0
+
+          if __name__ == "__main__":
+              main()
+          EOF
+          uv run --locked --python 3.12 python -m pyfasm check "$WORK/math_check.py" --target linux --profile pure-fasmg --strict
+          uv run --locked --python 3.12 python -m pyfasm emit-asm "$WORK/math_check.py" --target linux --profile pure-fasmg -o "$WORK/math_pure.asm"
+          test -s "$WORK/math_pure.asm"
+          uv run --locked --python 3.12 python -m pyfasm compile "$WORK/math_check.py" --target linux --profile pure-fasmg -o "$WORK/math_pure.elf"
+          OUT_PURE="$("$WORK/math_pure.elf")"
+          echo "pure-fasmg stdout: $OUT_PURE"
+          test "$OUT_PURE" = "$(uv run --locked --python 3.12 python "$WORK/math_check.py")"
+
+          uv run --locked --python 3.12 python -m pyfasm check "$WORK/math_check.py" --target linux --profile compiled-python --strict
+          uv run --locked --python 3.12 python -m pyfasm compile "$WORK/math_check.py" --target linux --profile compiled-python -o "$WORK/math_cp.elf"
+          OUT_CP="$("$WORK/math_cp.elf")"
+          echo "compiled-python stdout: $OUT_CP"
+          test "$OUT_CP" = "$(uv run --locked --python 3.12 python "$WORK/math_check.py")"
+
+      - name: Run cross-OS compiler & differential tests
+        run: |
+          uv run --locked --python 3.12 pytest -q tests/test_fasmg_ir_prototype.py tests/test_ir_optimizer_and_cross_os.py tests/test_advanced_compiler_features.py tests/test_differential_corpus.py tests/test_portable_callback_errors.py
+
+  macos-arm64-native:
+    name: macOS Apple Silicon (ARM64 Mach-O + .app + codesign)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Sync Python 3.12 environment
+        run: uv sync --locked --python 3.12
+
+      - name: Compile, verify codesign, and execute macOS ARM64 Mach-O and .app bundle
+        run: |
+          set -euo pipefail
+          WORK="$(mktemp -d)"
+          mkdir -p "$WORK/proj"
+          cat > "$WORK/proj/helper.py" <<'EOF'
+          def compute(n: int) -> int:
+              return (-n) // 3 + (n % 3)
+          EOF
+          cat > "$WORK/proj/main.py" <<'EOF'
+          import helper
+
+          def main() -> int:
+              print(f"ARM64:{helper.compute(7)}")
+              return 0
+
+          if __name__ == "__main__":
+              main()
+          EOF
+          uv run --locked --python 3.12 python -m pyfasm check "$WORK/proj" --target macos-arm64 --profile compiled-python --strict
+          uv run --locked --python 3.12 python -m pyfasm emit-asm "$WORK/proj" --target macos-arm64 --profile compiled-python -o "$WORK/arm64.s"
+          test -s "$WORK/arm64.s"
+
+          uv run --locked --python 3.12 python -m pyfasm compile "$WORK/proj" --target macos-arm64 --profile compiled-python -o "$WORK/app_arm64"
+          codesign --verify --strict --verbose=2 "$WORK/app_arm64"
+          OUT_BIN="$("$WORK/app_arm64")"
+          echo "macos-arm64 stdout: $OUT_BIN"
+          test "$OUT_BIN" = "ARM64:-2"
+
+          uv run --locked --python 3.12 python -m pyfasm compile "$WORK/proj" --target macos-arm64 --profile compiled-python --app-bundle --gui -o "$WORK/TestBundle"
+          codesign --verify --strict --verbose=2 "$WORK/TestBundle.app"
+          test -f "$WORK/TestBundle.app/Contents/Info.plist"
+
+      - name: Run Apple Silicon Mach-O and differential test suite
+        run: |
+          uv run --locked --python 3.12 pytest -q tests/test_advanced_compiler_features.py tests/test_ir_optimizer_and_cross_os.py tests/test_differential_corpus.py tests/test_portable_callback_errors.py
+
+  macos-intel-x64:
+    name: macOS x86_64 (fasm.darwin + Mach-O checks)
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Sync Python 3.12 environment
+        run: uv sync --locked --python 3.12
+
+      - name: Verify pure macOS x64 compilation and cross-OS tests
+        run: |
+          set -euo pipefail
+          WORK="$(mktemp -d)"
+          cat > "$WORK/hello.py" <<'EOF'
+          def main() -> int:
+              print(40 + 2)
+              return 0
+          EOF
+          uv run --locked --python 3.12 python -m pyfasm compile "$WORK/hello.py" --target macos --profile pure -o "$WORK/hello.macho"
+          codesign --verify --strict "$WORK/hello.macho"
+          OUT_X64="$("$WORK/hello.macho")"
+          echo "macos x64 pure stdout: $OUT_X64"
+          test "$OUT_X64" = "42"
+          uv run --locked --python 3.12 python -m pyfasm emit-asm "$WORK/hello.py" --target macos --profile pure-fasmg -o "$WORK/hello_fasmg.asm"
+          test -s "$WORK/hello_fasmg.asm"
+          uv run --locked --python 3.12 pytest -q tests/test_portable_callback_errors.py tests/test_fasmg_ir_prototype.py tests/test_ir_optimizer_and_cross_os.py tests/test_advanced_compiler_features.py

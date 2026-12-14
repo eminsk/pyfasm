@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pyfasm64"
-version = "2.6.0"
-description = "Python-to-x86-64 FASM compiler and project bundler for a checked native subset"
+version = "2.7.0"
+description = "Dual-ABI Python-to-FASM native AOT compiler and project bundler (compiled-python, pure-fasmg, pure) for Windows, Linux, and macOS"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -30,7 +30,9 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
     "Programming Language :: Python :: 3.15",
+    "Programming Language :: Python :: 3.16",
     "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Python :: Implementation :: PyPy",
     "Topic :: Software Development :: Compilers",
     "Topic :: Software Development :: Code Generators",
     "Topic :: Software Development :: Build Tools",
@@ -42,7 +44,7 @@ pyfasm64 = "pyfasm.cli:main"
 pyfasm = "pyfasm.cli:main"
 
 [project.urls]
-Homepage = "https://eminsk.github.io/#pyfasm"
+Homepage = "https://eminsk.github.io/pyfasm64.html"
 Documentation = "https://github.com/eminsk/pyfasm#readme"
 Repository = "https://github.com/eminsk/pyfasm"
 Issues = "https://github.com/eminsk/pyfasm/issues"
@@ -52,6 +54,7 @@ Forum = "https://board.flatassembler.net/topic.php?t=24431"
 packages = ["src/pyfasm", "src/pyfasm64"]
 artifacts = [
     "src/pyfasm/bin/*",
+    "src/pyfasm/include/**/*",
     "src/pyfasm/templates/**/*.asm",
 ]
 

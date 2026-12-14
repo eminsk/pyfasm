@@ -308,6 +308,54 @@ class FasmRunner:
 
         return str(inc_path)
 
+    def locate_fasmg(self, explicit_path: Optional[str] = None) -> str:
+        """Locate the FASM 2 (fasmg) engine bundled with pyfasm or fasm-modern-sdk."""
+        env_fasmg = os.environ.get("PYFASM_FASMG_PATH")
+        for cand_override in (explicit_path, env_fasmg):
+            if cand_override and os.path.exists(cand_override):
+                return str(Path(cand_override).resolve())
+
+        pkg_bin = Path(__file__).resolve().parent / "bin"
+        sdk_bin = Path(__file__).resolve().parents[3] / "fasm-modern-sdk" / "bin"
+        home_sdk_bin = Path.home() / "fasm-modern-sdk" / "bin"
+        if os.name == "nt":
+            names = ("fasmg.exe", "FASMG.EXE")
+        elif sys.platform == "darwin":
+            names = ("fasmg.darwin", "fasmg")
+        else:
+            names = ("fasmg.x64", "fasmg")
+
+        for folder in (pkg_bin, sdk_bin, home_sdk_bin):
+            for name in names:
+                cand = folder / name
+                if cand.is_file():
+                    if os.name != "nt":
+                        try:
+                            os.chmod(cand, 0o755)
+                        except OSError:
+                            pass
+                    return str(cand.resolve())
+
+        for name in names:
+            which = shutil.which(name)
+            if which:
+                return str(Path(which).resolve())
+
+        raise FileNotFoundError(
+            "fasmg executable not found! Checked bundled bin/ and fasm-modern-sdk/bin/."
+        )
+
+    def locate_fasmg_include(self, explicit_include: Optional[str] = None) -> str:
+        """Locate the include/fasmg macro directory for FASM 2 assembly."""
+        env_inc = os.environ.get("PYFASM_FASMG_INCLUDE_PATH")
+        pkg_inc = Path(__file__).resolve().parent / "include" / "fasmg"
+        sdk_inc = Path(__file__).resolve().parents[3] / "fasm-modern-sdk" / "include" / "fasmg"
+        home_sdk_inc = Path.home() / "fasm-modern-sdk" / "include" / "fasmg"
+        for cand in (explicit_include, env_inc, pkg_inc, sdk_inc, home_sdk_inc):
+            if cand and Path(cand).is_dir() and (Path(cand) / "fasm2.inc").is_file():
+                return str(Path(cand).resolve())
+        return str(Path(self.include_path).resolve())
+
     @staticmethod
     def _windows_fasm_path(path: Path) -> str:
         """Return an FASM-compatible path on Windows.
@@ -400,32 +448,28 @@ class FasmRunner:
         except Exception:
             return False
 
-    def assemble(
+    def _run_assembler_binary(
         self,
-        asm_content: str,
+        assembler_exe: str,
+        include_dir: str,
+        extra_flags: list[str],
+        asm_content: Optional[str],
         output_binary: str,
         asm_file_path: Optional[str] = None,
-        keep_asm: bool = True
+        keep_asm: bool = True,
     ) -> Tuple[bool, str]:
-        """
-        Assembles asm_content into output_binary using FASM.
-        Returns (success: bool, log_message: str).
-        """
+        """Shared assembly helper supporting Unicode staging and Apple Silicon Rosetta fallback."""
         out_bin = Path(output_binary).resolve()
         out_bin.parent.mkdir(parents=True, exist_ok=True)
-
-        if asm_file_path:
-            asm_path = Path(asm_file_path).resolve()
-        else:
-            asm_path = out_bin.with_suffix(".asm")
-
-        asm_path.parent.mkdir(parents=True, exist_ok=True)
-        # Path.write_text(newline=...) requires Python 3.10+; open() works on 3.8+.
-        with open(asm_path, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(asm_content.replace('\r\n', '\n'))
+        asm_path = Path(asm_file_path).resolve() if asm_file_path else out_bin.with_suffix(".asm")
+        if asm_content is not None:
+            asm_path.parent.mkdir(parents=True, exist_ok=True)
+            normalized = asm_content.replace("\r\n", "\n") if "\r" in asm_content else asm_content
+            with open(asm_path, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(normalized)
 
         env = os.environ.copy()
-        env["INCLUDE"] = self._windows_fasm_path(Path(self.include_path))
+        env["INCLUDE"] = self._windows_fasm_path(Path(include_dir))
 
         stage_dir = None
         fasm_asm_path = asm_path
@@ -433,29 +477,17 @@ class FasmRunner:
         fasm_cwd = asm_path.parent
         if os.name == "nt" and any(
             any(ord(char) >= 128 for char in value)
-            for value in (
-                str(asm_path),
-                str(out_bin),
-                self.fasm_path,
-                self.include_path,
-            )
+            for value in (str(asm_path), str(out_bin), assembler_exe, include_dir)
         ):
-            # FASM's Windows build cannot open Unicode source/output paths on
-            # every system code page.  Assemble in an ASCII-named temporary
-            # directory and copy the result back using Python's Unicode APIs.
             stage_dir = Path(tempfile.mkdtemp(prefix="pyfasm-fasm-"))
             fasm_asm_path = stage_dir / "input.asm"
             fasm_out_bin = stage_dir / "output.bin"
-            with open(fasm_asm_path, "w", encoding="utf-8", newline="\n") as fh:
-                fh.write(asm_content.replace('\r\n', '\n'))
+            shutil.copy2(asm_path, fasm_asm_path)
             fasm_cwd = stage_dir
 
-        # FASM on Linux/macOS defaults to 16 MB of assembler memory, which is too
-        # small for targets that embed large reserved areas (e.g. the MyOS heap).
         cmd = [
-            self._windows_fasm_path(Path(self.fasm_path)),
-            "-m",
-            str(_fasm_memory_kb()),
+            self._windows_fasm_path(Path(assembler_exe)),
+            *extra_flags,
             self._windows_fasm_path(fasm_asm_path),
             self._windows_fasm_path(fasm_out_bin),
         ]
@@ -468,7 +500,7 @@ class FasmRunner:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
-                check=False
+                check=False,
             )
             if res.returncode != 0 and sys.platform == "darwin" and shutil.which("arch"):
                 arch_res = subprocess.run(
@@ -478,7 +510,7 @@ class FasmRunner:
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,
-                    check=False
+                    check=False,
                 )
                 if arch_res.returncode == 0:
                     res = arch_res
@@ -504,7 +536,7 @@ class FasmRunner:
                         stdout=subprocess.PIPE,
                         stderr=subprocess.STDOUT,
                         text=True,
-                        check=False
+                        check=False,
                     )
                     success = (arch_res.returncode == 0) and fasm_out_bin.exists()
                     if success and fasm_out_bin != out_bin:
@@ -517,3 +549,64 @@ class FasmRunner:
         finally:
             if stage_dir is not None:
                 shutil.rmtree(stage_dir, ignore_errors=True)
+
+    def assemble(
+        self,
+        asm_content: str,
+        output_binary: str,
+        asm_file_path: Optional[str] = None,
+        keep_asm: bool = True,
+    ) -> Tuple[bool, str]:
+        """Assembles asm_content into output_binary using FASM 1.73.x."""
+        return self._run_assembler_binary(
+            self.fasm_path,
+            self.include_path,
+            ["-m", str(_fasm_memory_kb())],
+            asm_content,
+            output_binary,
+            asm_file_path=asm_file_path,
+            keep_asm=keep_asm,
+        )
+
+    def assemble_fasmg(
+        self,
+        asm_content: str,
+        output_binary: str,
+        asm_file_path: Optional[str] = None,
+        keep_asm: bool = True,
+        fasmg_path: Optional[str] = None,
+        include_path: Optional[str] = None,
+    ) -> Tuple[bool, str]:
+        """Assembles FASM 2 (fasmg) source into an executable or COFF/ELF/Mach-O object."""
+        exe = self.locate_fasmg(fasmg_path)
+        inc = self.locate_fasmg_include(include_path)
+        return self._run_assembler_binary(
+            exe,
+            inc,
+            [],
+            asm_content,
+            output_binary,
+            asm_file_path=asm_file_path,
+            keep_asm=keep_asm,
+        )
+
+    def assemble_fasmg_file(
+        self,
+        asm_file_path: str,
+        output_binary: str,
+        keep_asm: bool = False,
+        fasmg_path: Optional[str] = None,
+        include_path: Optional[str] = None,
+    ) -> Tuple[bool, str]:
+        """Assemble an existing `.asm` file on disk via `fasmg` without copying strings in RAM."""
+        exe = self.locate_fasmg(fasmg_path)
+        inc = self.locate_fasmg_include(include_path)
+        return self._run_assembler_binary(
+            exe,
+            inc,
+            [],
+            None,
+            output_binary,
+            asm_file_path=asm_file_path,
+            keep_asm=keep_asm,
+        )

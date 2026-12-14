@@ -1,6 +1,11 @@
 """
-x86_64 Code Generator for PyFASM.
-Emits clean, optimized Flat Assembler (FASM) assembly instructions.
+x86_64 Code Generator for PyFASM (Legacy Monolithic Backend — FROZEN / COMPATIBILITY ONLY).
+
+Architectural Note (Roadmap G1.7):
+New native compiler capabilities (Dual-ABI CPython C-ABI, AArch64, DWARF, and
+zero-runtime checked ``pure-fasmg``) live in ``fasmg_backend.py``,
+``aarch64_backend.py``, and ``pure_fasmg_backend.py``. This legacy module is
+retained strictly for backward compatibility with ``--profile pure``.
 """
 from __future__ import annotations
 import ast
@@ -187,10 +192,14 @@ class X64CodeGen:
         icon_path: Optional[str] = None,
         py_version: Optional[Tuple[int, int]] = None,
         py_micro: Optional[int] = None,
+        callback_policy: str = "terminal",
     ):
         self.icon_path = icon_path
         self.module = module
         self.target = target
+        self.callback_policy = (callback_policy or "terminal").strip().lower()
+        if self.callback_policy not in ("terminal", "report"):
+            raise ValueError(f"Unsupported callback policy: {callback_policy!r}")
         self.py_version = py_version or (sys.version_info.major, sys.version_info.minor)
         self.py_micro = py_micro if py_micro is not None else sys.version_info.micro
         self.lines: List[str] = []
@@ -698,11 +707,12 @@ class X64CodeGen:
             hint="Use `bundle --include-runtime` for unsupported Python exception semantics.",
         ))
 
-    def _emit_runtime_failure(self, kind: str, *, with_message: bool = False) -> None:
+    def _emit_runtime_failure(self, kind: str, *, with_message: bool = False, terminate: bool = True) -> None:
         """Fail visibly instead of returning a successful-looking zero value.
 
-        This is a terminal native error, not Python exception propagation.
-        Align independently of any unfinished expression/call argument staging.
+        When ``terminate`` is False (used by ``--callback-policy report``), the
+        caller holds an active frame centered at ``RBP`` and returns cleanly to
+        the foreign C/GUI/HTTP caller instead of terminating the process.
         """
         if not with_message:
             self.emit("xor r8d, r8d", "terminal unsupported path has no exception-message ABI")
@@ -749,14 +759,17 @@ class X64CodeGen:
         write_segment()
         self.emit_raw(f"{no_message}:")
         write_segment(self.get_or_create_string("\n"), 1)
-        if self.target in ("win64", "dll"):
-            self.emit("mov ecx, 1")
-            self.emit("call [ExitProcess]")
-        elif self.target in ("linux", "macos", "apple"):
-            self.emit("mov edi, 1")
-            self.emit(f"mov eax, {60 if self.target == 'linux' else '0x2000001'}")
-            self.emit("syscall")
-        self.emit("ud2", "terminal error must never resume")
+        if terminate:
+            if self.target in ("win64", "dll"):
+                self.emit("mov ecx, 1")
+                self.emit("call [ExitProcess]")
+            elif self.target in ("linux", "macos", "apple"):
+                self.emit("mov edi, 1")
+                self.emit(f"mov eax, {60 if self.target == 'linux' else '0x2000001'}")
+                self.emit("syscall")
+            self.emit("ud2", "terminal error must never resume")
+        else:
+            self.emit("jmp _pyfasm_report_callback_done")
 
     def _emit_exception_transfer(self, kind: str, message: bool = False, with_object: bool = False) -> None:
         if not message:
@@ -2880,8 +2893,9 @@ class X64CodeGen:
     def _get_data_section(self) -> str:
         lines = []
         if self.target in ("win64", "dll"):
+            from pyfasm.runtime_callback_checks import apply_callback_policy
             from pyfasm.runtime_win64 import get_win64_runtime_data
-            lines.append(get_win64_runtime_data(features=self.features))
+            lines.append(apply_callback_policy(get_win64_runtime_data(features=self.features), policy=self.callback_policy))
         elif self.target == "linux":
             from pyfasm.runtime_linux import get_linux_runtime_data
             lines.append(get_linux_runtime_data())
@@ -2954,19 +2968,23 @@ class X64CodeGen:
         return "\n".join(lines)
 
     def _get_runtime_code(self) -> str:
-        from pyfasm.runtime_callback_checks import add_checked_list_repr_runtime
+        from pyfasm.runtime_callback_checks import (
+            add_checked_list_repr_runtime,
+            apply_callback_policy,
+        )
         if self.target in ("win64", "dll"):
             from pyfasm.runtime_win64 import get_win64_runtime_code
-            return add_checked_list_repr_runtime(get_win64_runtime_code(features=self.features))
+            raw_rt = get_win64_runtime_code(features=self.features)
         elif self.target == "linux":
             from pyfasm.runtime_linux import get_linux_runtime_code
-            return add_checked_list_repr_runtime(get_linux_runtime_code())
+            raw_rt = get_linux_runtime_code()
         elif self.target in ("macos", "apple"):
             from pyfasm.runtime_macos import get_macos_runtime_code
-            return add_checked_list_repr_runtime(get_macos_runtime_code())
+            raw_rt = get_macos_runtime_code()
         else:
             from pyfasm.runtime_myos import get_myos_runtime_code
-            return add_checked_list_repr_runtime(get_myos_runtime_code())
+            raw_rt = get_myos_runtime_code()
+        return apply_callback_policy(add_checked_list_repr_runtime(raw_rt), policy=self.callback_policy)
 
     def _get_entry_point(self) -> str:
         lines = []
@@ -3069,6 +3087,29 @@ class X64CodeGen:
             self._emit_runtime_failure(kind, with_message=True)
             self.emit_raw(f"{next_kind}:")
         self._emit_runtime_failure("unknown native exception status")
+
+        if self.callback_policy == "report":
+            self.emit_raw("_pyfasm_report_callback_exception:")
+            self.emit("push rbp")
+            self.emit("mov rbp, rsp")
+            self.emit("push rsi")
+            self.emit("push rdi")
+            for kind, tag in NATIVE_ERROR_TAGS.items():
+                next_kind = self.new_label("next_report_error")
+                self.emit(f"cmp edx, {tag}")
+                self.emit(f"jne {next_kind}")
+                self._emit_runtime_failure(kind, with_message=True, terminate=False)
+                self.emit_raw(f"{next_kind}:")
+            self._emit_runtime_failure("unknown native exception status", terminate=False)
+            self.emit_raw("_pyfasm_report_callback_done:")
+            self.emit("lea rsp, [rbp - 16]")
+            self.emit("pop rdi")
+            self.emit("pop rsi")
+            self.emit("mov rsp, rbp")
+            self.emit("pop rbp")
+            self.emit("xor eax, eax")
+            self.emit("xor edx, edx")
+            self.emit("ret")
 
         # Unresolved symbols must never become successful zero-returning stubs.
         if self.unresolved_symbols:

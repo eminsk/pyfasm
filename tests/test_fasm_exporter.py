@@ -95,16 +95,16 @@ def test_cli_docs(capsys):
     res = main()
     assert res == 0
     captured = capsys.readouterr()
-    assert "PyFASM64: Python-to-Pure-FASM x86_64 Compiler (Checked Subset)" in captured.out
-    assert "What's New in v0.1.14" in captured.out
+    assert "PyFASM64: Dual-ABI Python-to-FASM Native AOT Compiler" in captured.out
+    assert "Architecture Overview" in captured.out
 
     # Test Russian docs
     sys.argv = ["pyfasm", "docs", "--ru"]
     res_ru = main()
     assert res_ru == 0
     captured_ru = capsys.readouterr()
-    assert "PyFASM64: Компилятор Python в FASM x86_64 (проверяемое подмножество)" in captured_ru.out
-    assert "Что нового в v0.1.14" in captured_ru.out
+    assert "PyFASM64: Нативный AOT-компилятор Python в FASM" in captured_ru.out
+    assert "Архитектура компилятора" in captured_ru.out
 
 
 def test_fasm_modern_sdk_includes_bundled():

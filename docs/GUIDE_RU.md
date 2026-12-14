@@ -1,11 +1,9 @@
 # Полное профессиональное руководство по PyFASM64
 
 **PyFASM64** (пакет `pyfasm64` на PyPI, модули `pyfasm64` и `pyfasm`) — это
-AOT-компилятор и бандлер для проверяемого подмножества Python. Он генерирует
-**Flat Assembler (FASM) x86-64** и собирает Windows PE64, Linux ELF64 и Intel
-macOS Mach-O. Режим Windows runtime bundle отдельно включает CPython; это не
-перевод сторонних пакетов в FASM. Apple ARM64 и universal binary пока не
-заявляются.
+AOT-компилятор и бандлер проектов в трёх профилях: **`--profile compiled-python`**
+(Dual-ABI SSA/CFG IR + `fasmg` / `AArch64Backend` + CPython/PyPy/No-GIL C-ABI для полных проектов и библиотек `customtkinter`/`numpy`/`pygame`), **`--profile pure-fasmg`**
+(автономные безрантаймовые 3 КБ бинарники PE64/ELF64/Mach-O64) и **`--profile pure`** (классический FASM 1.73 с `--callback-policy=terminal|report`). Поддерживаются Windows x64, Linux (x64/ARM64) и macOS (Intel x64, Apple Silicon ARM64 `.app` и Universal).
 
 ---
 
@@ -23,7 +21,7 @@ pip install pyfasm64
 pyfasm64 --version
 ```
 
-Внутри пакета уже поставляются бинарники FASM (`FASM.EXE`, `fasm.x64`, `fasm.darwin`) и заголовочные файлы. При необходимости использовать свой бинарник FASM можно через переменные окружения `PYFASM_FASM_PATH` (или `FASM_PATH`) и `PYFASM_INCLUDE_PATH`.
+Пакет включает бинарники и заголовки FASM 1.73 (`FASM.EXE`, `fasm.x64`, `fasm.darwin`) и FASM 2 (`fasmg.exe`, `fasmg.x64`, `include/fasmg/`). При необходимости используйте `PYFASM_FASM_PATH`, `PYFASM_FASMG_PATH`, `PYFASM_OBJ_CACHE` (кэш `.obj`-шардов) и `PYFASM_SHARD_THRESHOLD`. Подробную таблицу совместимости по всем профилям см. в [COMPATIBILITY_MATRIX.md](COMPATIBILITY_MATRIX.md).
 
 ---
 

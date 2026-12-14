@@ -12,6 +12,25 @@ behavior.
 
 ## [Unreleased]
 
+## [2.7.0] - 2026-12-14
+
+### Added
+- **Dual-ABI SSA/CFG IR + `fasmg` / `AArch64Backend` Compiler (`--profile compiled-python` & `--profile pure-fasmg`)**:
+  - Full Python compiler (`ir.py`, `ir_opt.py`, `fasmg_backend.py`, `native_linker.py`, `package_engine.py`, `project_compiler.py`) compiling application + pure-Python `site-packages` into native machine code with an in-binary `sys.meta_path` Finder/Loader (`_runtime` zero `.py` package sources) and full C-extension/DLL/asset collection (`customtkinter 6.0.0`, `numpy 2.5.5`, `pygame 2.6.1`).
+  - Dynamic C-ABI symbol resolver supporting **18 Python runtimes**: CPython `3.8–3.16`, Free-Threaded `No-GIL 3.13t–3.16t`, and `PyPy 3.8–3.12` (`PyPy*` fallback, `PyRun_StringFlags` / `PyPyRun_StringFlags`).
+  - `PureFasmgBackend` (`--profile pure-fasmg`) generating minimal standalone Win64 PE64 / Linux ELF64 / macOS Mach-O64 binaries (`3 KB`–`4 KB`, up to ~26x speedup over CPython 3.15.2) with explicit traps (`exit 2` overflow, `exit 3` div0, `exit 4` OOM/arena).
+  - `AArch64Backend` (`linux-arm64` ELF64 `EM_AARCH64`, 16 KB-aligned `macos-arm64` Mach-O with SHA-256 `LC_CODE_SIGNATURE`, `macos-universal` `0xCAFEBABE`, `.app` bundles, `sys.meta_path`, and `Py_FinalizeEx`).
+- Slotted SSA/CFG IR nodes (`slots=True`), algebraic strength reductions, and local SSA CSE (`-0.0`/`NaN` bit-exact) in `src/pyfasm/ir_opt.py`.
+- Win64 `.pdata`/`.xdata` `UNWIND_INFO` (`DataDirectory[3]` `EXCEPTION_TABLE`) emission in `src/pyfasm/native_linker.py` and `public _pyfasm_fn_end_*` exports in `src/pyfasm/fasmg_backend.py`.
+- Library-first COFF64 shard partitioning and content-addressed incremental `.obj` shard caching (`PYFASM_OBJ_CACHE`) in `src/pyfasm/project_compiler.py` (~3.56x faster warm rebuilds on `numpy`).
+- Foreign callback recovery policy `--callback-policy=terminal|report` (`src/pyfasm/runtime_callback_checks.py`) across GUI, worker threads, and HTTP (`HTTP 500`) boundaries, plus unified `--profile` across `check`, `compile`, and `emit-asm`.
+- Cross-OS CI workflow [`.github/workflows/ci-cross-os.yml`](.github/workflows/ci-cross-os.yml), compatibility matrix [`docs/COMPATIBILITY_MATRIX.md`](docs/COMPATIBILITY_MATRIX.md), and differential corpus suite [`tests/test_differential_corpus.py`](tests/test_differential_corpus.py).
+
+### Fixed
+- Replace `PyObject_RichCompareBool` with `PyObject_RichCompare` + `PyObject_IsTrue` in `fasmg_backend.py` and `aarch64_backend.py` (plus 32-bit sign checks `cmp32_imm`) so `nan == nan` evaluates to `False` identically to CPython.
+- Fix `--profile pure-fasmg` Python floor division (`//` & `%`), `INT64_MIN` literal lowering, `INT64_MIN // -1` `OverflowError` trap, `NaN`/`inf`/`-inf`/`-0.0` comparisons and formatting, `abs`/`min`/`max`/`int`/`float`/`bool`/`**`, cross-scalar `Unbox`, and function-scoped arena watermark reset.
+- Route `--profile compiled-python` `SyntaxError` failures cleanly through `E1001` diagnostics instead of raw tracebacks.
+
 ## [2.6.0] - 2026-12-13
 
 ### Added

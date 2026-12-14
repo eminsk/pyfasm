@@ -218,27 +218,62 @@ def main() -> int:
     p_compile.add_argument("--export-fasm", "-f", nargs="?", const="FASM", default=None, help="Export complete self-contained compilable FASM source directory with build scripts (default: FASM)")
     p_compile.add_argument("--icon", default=None, help="Path to .ico icon file for PE resources, window, and taskbar")
     p_compile.add_argument("--strict", action="store_true", help="Treat compiler warnings (external imports, unsupported dunders, unresolved symbols) as errors")
+    p_compile.add_argument(
+        "--profile",
+        choices=["pure", "pure-fasmg", "compiled-python"],
+        default="pure",
+        help="Compilation profile: 'pure' (legacy x64 subset), 'pure-fasmg' (zero-runtime fasmg IR + bounded arena/overflow checks), or 'compiled-python' (full CPython C-ABI)",
+    )
+    p_compile.add_argument("--onefile", action="store_true", help="Package compiled-python output as a single self-extracting executable")
+    p_compile.add_argument("--python", dest="python_executable", default=None, help="Target Python interpreter for --profile compiled-python")
+    p_compile.add_argument("--no-stdlib", action="store_true", help="Skip staging CPython Lib/DLLs into _runtime (smaller build when host runtime exists)")
+    p_compile.add_argument("--no-compile-packages", action="store_true", help="Skip AOT compiling pure-Python third-party site-packages")
+    p_compile.add_argument("--app-bundle", action="store_true", help="Package macOS output as a .app bundle with Info.plist")
+    p_compile.add_argument(
+        "--callback-policy",
+        choices=["terminal", "report"],
+        default="terminal",
+        help="Uncaught native exception policy at GUI/thread/HTTP callback boundaries (default: terminal)",
+    )
 
     # Subcommand: check
     p_check = subparsers.add_parser("check", help="Validate Python compatibility and report errors/warnings without assembling")
     p_check.add_argument("source", help="Path to input Python source file (.py) or project directory")
     p_check.add_argument("--python-version", "--py-ver", default=None, help="Target Python language version (default: auto-detected host version)")
-    p_check.add_argument("--target", default="win64", help="Target OS platform (win64, dll, linux, macos, apple, myos)")
+    p_check.add_argument("--target", default="win64", help="Target OS platform (win64, dll, linux, linux-arm64, macos, macos-arm64, macos-universal, apple, myos)")
     p_check.add_argument("--gui", "--windowed", "-w", action="store_true", help="Validate under GUI windowed subsystem")
     p_check.add_argument("--strict", action="store_true", help="Treat warnings as errors (non-zero exit code)")
     p_check.add_argument("--verbose", "-v", action="store_true", help="Enable verbose diagnostics")
+    p_check.add_argument(
+        "--profile",
+        choices=["pure", "pure-fasmg", "compiled-python"],
+        default="pure",
+        help="Compilation profile to validate (default: pure)",
+    )
 
     # Subcommand: emit-asm
-    p_asm = subparsers.add_parser("emit-asm", help="Output generated FASM x64 assembly to stdout or file")
+    p_asm = subparsers.add_parser("emit-asm", help="Output generated FASM assembly (or AArch64 listing) to stdout or file")
     p_asm.add_argument("source", help="Path to input Python source file (.py) or project directory")
     p_asm.add_argument("--python-version", "--py-ver", default=None, help="Target Python language version (default: auto-detected host version)")
     p_asm.add_argument("-o", "--output", help="Path to output .asm file")
-    p_asm.add_argument("--target", default="win64", help="Target OS platform (win64, dll, linux, macos, apple, myos)")
+    p_asm.add_argument("--target", default="win64", help="Target OS platform (win64, dll, linux, linux-arm64, macos, macos-arm64, macos-universal, apple, myos)")
     p_asm.add_argument("--gui", "--windowed", "-w", action="store_true", help="Target GUI windowed application structure")
     p_asm.add_argument("--console", "-c", action="store_true", help="Target console application structure")
     p_asm.add_argument("--icon", default=None, help="Path to .ico icon file for PE resources")
     p_asm.add_argument("--strict", action="store_true", help="Treat compiler warnings as errors")
     p_asm.add_argument("--verbose", "-v", action="store_true", help="Enable verbose output")
+    p_asm.add_argument(
+        "--profile",
+        choices=["pure", "pure-fasmg", "compiled-python"],
+        default="pure",
+        help="Compilation profile for assembly generation (default: pure)",
+    )
+    p_asm.add_argument(
+        "--callback-policy",
+        choices=["terminal", "report"],
+        default="terminal",
+        help="Uncaught native exception policy at GUI/thread/HTTP callback boundaries (default: terminal)",
+    )
 
     # Subcommand: bundle
     p_bundle = subparsers.add_parser("bundle", help="Bundle a full Python project into a native x64 monolithic executable")
@@ -246,7 +281,8 @@ def main() -> int:
     p_bundle.add_argument("-e", "--entry", help="Path to main entry script (default: auto-detected)")
     p_bundle.add_argument("-o", "--output", help="Path to output executable (.exe, .elf, .macho)")
     p_bundle.add_argument("--console", action="store_true", help="Build console launcher instead of GUI (shows stdout/stderr)")
-    p_bundle.add_argument("--target", choices=["win64", "linux", "macos", "apple"], default="win64", help="Target OS platform for launcher (win64, linux, macos)")
+    p_bundle.add_argument("--target", choices=["win64", "linux", "linux-arm64", "macos", "macos-arm64", "macos-universal", "apple"], default="win64", help="Target OS platform for launcher/binary")
+    p_bundle.add_argument("--app-bundle", action="store_true", help="Package macOS output as a .app bundle with Info.plist")
     p_bundle.add_argument("--include-bin", action="append", default=[], help="Path to external binary or tool to include inside the bundle (e.g. ffmpeg.exe, mpv-2.dll)")
     p_bundle.add_argument("--include-venv", action="store_true", help="Copy the nearest project .venv/venv (requires a compatible base Python; does not make a venv relocatable)")
     p_bundle.add_argument("--include-runtime", action="store_true", help="Include Windows x64 CPython and all installed packages; preserves original library behavior")
@@ -254,6 +290,12 @@ def main() -> int:
     p_bundle.add_argument("--dir-mode", action="store_true", help="Build directory-wrapper launcher instead of monolithic single-file")
     p_bundle.add_argument("--export-fasm", "-f", nargs="?", const="FASM", default=None, help="Export complete self-contained compilable FASM source directory with build scripts (default: FASM)")
     p_bundle.add_argument("--icon", default=None, help="Path to .ico icon file for PE resources, window, and taskbar")
+    p_bundle.add_argument(
+        "--profile",
+        choices=["bundle", "compiled-python"],
+        default="bundle",
+        help="Build mode: 'bundle' (launcher) or 'compiled-python' (full AOT Python->fasmg compilation)",
+    )
 
 
     # Subcommand: clean
@@ -336,6 +378,22 @@ def main() -> int:
         return 0
 
     if args.command == "bundle":
+        if getattr(args, "profile", "bundle") == "compiled-python":
+            success, out_bin, log = compiler.compile_project_fasmg(
+                source_path=args.entry or args.project_dir,
+                output_binary=args.output,
+                gui=not args.console,
+                onefile=not args.dir_mode,
+                python_executable=args.python_executable,
+                icon_path=args.icon,
+                target=args.target,
+                app_bundle=getattr(args, "app_bundle", False),
+            )
+            if not success:
+                print(f"[PyFASM ERROR] Project compilation failed:\n{log}", file=sys.stderr)
+                return 1
+            print(f"[PyFASM SUCCESS] Compiled project with fasmg profile: {out_bin}")
+            return 0
         from pyfasm.bundler import ProjectBundler
         bundler = ProjectBundler(compiler.fasm_runner)
         success, out_bin, log = bundler.bundle(
@@ -369,6 +427,7 @@ def main() -> int:
             target=args.target,
             strict=args.strict,
             gui=gui_opt,
+            profile=args.profile,
         )
         if report.items:
             print(report.format_all(), file=sys.stderr)
@@ -388,6 +447,13 @@ def main() -> int:
             icon_path=args.icon,
             strict=args.strict,
             gui=gui_opt,
+            profile=args.profile,
+            onefile=args.onefile,
+            python_executable=args.python_executable,
+            include_stdlib=not args.no_stdlib,
+            compile_third_party=not args.no_compile_packages,
+            app_bundle=getattr(args, "app_bundle", False),
+            callback_policy=getattr(args, "callback_policy", "terminal"),
         )
 
         if not success:
@@ -413,44 +479,18 @@ def main() -> int:
         return 0
 
     elif args.command == "emit-asm":
-        report, src_file, project_dir, _ = compiler._prepare_compile_inputs(args.source, args.target)
-        if report.has_errors or src_file is None or project_dir is None:
-            print(report.format_all(), file=sys.stderr)
-            return 1
-
-        from pyfasm.ast_parser import AstAnalyzer
-        from pyfasm.codegen_x64 import X64CodeGen
-
-        analyzer = AstAnalyzer(
-            project_root=project_dir,
-            py_version=compiler.py_version,
-            py_micro=compiler.py_micro,
-        )
-        parsed_mod = analyzer.parse_file(src_file, project_root=project_dir)
-        if gui_opt is True:
-            parsed_mod.is_gui_app = True
-            parsed_mod.is_modern_gui = True
-        elif gui_opt is False:
-            parsed_mod.is_gui_app = False
-        report.extend(parsed_mod.diagnostics)
-        if report.has_errors:
-            print(report.format_all(), file=sys.stderr)
-            return 1
-
-        codegen = X64CodeGen(
-            parsed_mod,
+        ok, asm_code, report = compiler.emit_asm_file(
+            source_path=args.source,
             target=args.target,
             icon_path=args.icon,
-            py_version=compiler.py_version,
-            py_micro=compiler.py_micro,
+            strict=args.strict,
+            gui=gui_opt,
+            profile=args.profile,
+            callback_policy=getattr(args, "callback_policy", "terminal"),
         )
-        asm_code = codegen.generate()
-        report.extend(codegen.diagnostics)
-        if args.strict:
-            report.promote_warnings_to_errors()
         if report.items:
             print(report.format_all(), file=sys.stderr)
-        if report.has_errors:
+        if not ok:
             return 1
 
         if args.output:

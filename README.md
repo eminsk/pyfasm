@@ -1,90 +1,41 @@
-# PyFASM64: Python-to-Pure-FASM x86_64 Compiler (Checked Subset)
+# PyFASM64: Dual-ABI Python-to-FASM Native AOT Compiler & Project Bundler
 
-For original installed GUI/scientific libraries on Windows x64, use
-`pyfasm64 bundle PROJECT --include-runtime --python PATH_TO_PYTHON`.
-This optional backend embeds CPython and installed packages behind a FASM launcher.
-Native `compile` supports a subset of Python and library APIs.
-See [runtime packaging and limitations](docs/RUNTIME.md).
-Development tasks and acceptance criteria: [compatibility roadmap (Russian)](docs/ROADMAP_RU.md).
+**PyFASM64** (`pyfasm64`, alias: `pyfasm`) compiles Python scripts, multi-package projects, and third-party libraries (`customtkinter`, `numpy`, `pygame`, FastAPI, PyQt/Tkinter) into native executables across **three explicit profiles**: **`--profile compiled-python`** (Dual-ABI SSA/CFG IR + `fasmg` / `AArch64Backend` + CPython/PyPy/No-GIL C-ABI with an in-binary `sys.meta_path` loader), **`--profile pure-fasmg`** (zero-runtime 3 KB standalone PE64/ELF64/Mach-O64 binaries), and **`--profile pure`** (legacy FASM 1.73 backend + `--callback-policy`).
 
-> 🌐 **Language / Язык:** **English** | [🇷🇺 Русский (Russian Documentation)](https://github.com/eminsk/pyfasm/blob/main/README_RU.md)
+> 🌐 **Language / Язык:** **English** | [🇷🇺 Русский (Russian Documentation)](https://github.com/eminsk/pyfasm/blob/main/README_RU.md) | [📘 Web Portal (EN / RU)](https://eminsk.github.io/pyfasm64.html)
 
 [![PyPI - Version](https://img.shields.io/pypi/v/pyfasm64?style=flat&logo=pypi&logoColor=white)](https://pypi.org/project/pyfasm64/)
 [![GitHub Release](https://img.shields.io/github/v/release/eminsk/pyfasm?style=flat&logo=github&logoColor=white&color=blue)](https://github.com/eminsk/pyfasm/releases)
 [![PyPI - Downloads](https://img.shields.io/pypi/dm/pyfasm64?style=flat&logo=pypi&logoColor=white)](https://pypi.org/project/pyfasm64/)
-[![Python versions: 3.8 - 3.15](https://img.shields.io/badge/python-3.8%20%7C%203.9%20%7C%203.10%20%7C%203.11%20%7C%203.12%20%7C%203.13%20%7C%203.14%20%7C%203.15-blue?style=flat&logo=python&logoColor=white)](https://pypi.org/project/pyfasm64/)
+[![Python: 3.8-3.16 | No-GIL 3.13t-3.16t | PyPy 3.8-3.12](https://img.shields.io/badge/python-3.8--3.16%20%7C%20No--GIL%203.13t--3.16t%20%7C%20PyPy%203.8--3.12-blue?style=flat&logo=python&logoColor=white)](https://pypi.org/project/pyfasm64/)
 [![CI](https://github.com/eminsk/pyfasm/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/eminsk/pyfasm/actions/workflows/ci.yml)
+[![Cross-OS CI](https://github.com/eminsk/pyfasm/actions/workflows/ci-cross-os.yml/badge.svg?branch=main)](https://github.com/eminsk/pyfasm/actions/workflows/ci-cross-os.yml)
 [![Conda package](https://img.shields.io/conda/vn/m_n_nik/pyfasm64.svg?style=flat&logo=condaforge)](https://anaconda.org/m_n_nik/pyfasm64)
 [![Debian Package](https://img.shields.io/github/v/release/eminsk/pyfasm?include_prereleases&label=Debian%20.deb&logo=debian)](https://github.com/eminsk/pyfasm/releases)
-[![Validation scope: CPython 3.12 / 3.15](https://img.shields.io/badge/Validation--scope-CPython%203.12%20%2F%203.15-blue.svg?style=flat)](https://python.org)
-[![Targets: Windows | Linux | macOS x86_64](https://img.shields.io/badge/Targets-Windows%20%7C%20Linux%20%7C%20macOS%20x86__64-purple.svg?style=flat)]()
-[![Backend: Flat Assembler x64](https://img.shields.io/badge/Backend-FASM%20x64%20v1.73.36-red.svg?style=flat)](https://flatassembler.net)
+[![Targets: Win64 | Linux x64/ARM64 | macOS x64/ARM64/Universal](https://img.shields.io/badge/Targets-Win64%20%7C%20Linux%20x64%2FARM64%20%7C%20macOS%20x64%2FARM64%2FUniversal-purple.svg?style=flat)](https://github.com/eminsk/pyfasm/blob/main/docs/COMPATIBILITY_MATRIX.md)
+[![Backend: fasmg + FASM 1.73.36 + AArch64](https://img.shields.io/badge/Backend-fasmg%20%2B%20FASM%201.73.36%20%2B%20AArch64-red.svg?style=flat)](https://github.com/eminsk/pyfasm/blob/main/docs/ARCHITECTURE.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat)](https://github.com/eminsk/pyfasm/blob/main/LICENSE)
 
 ---
 
-**PyFASM64** (package: `pyfasm64`, alias: `pyfasm`) is a native compiler for a
-documented, checked subset of Python. It emits **x86_64 Flat Assembler (FASM)**
-code and can bundle multi-module projects. Native compilation is distinct from
-the optional Windows CPython runtime-bundle mode; unsupported Python semantics
-are diagnosed rather than silently delegated.
+## Architecture Overview (Dual-ABI IR + `fasmg` + `AArch64Backend`)
 
-```
-Python Source Code (checked subset)
+```text
+Python Source / Multi-Package Project (AST + package_engine.py discovery)
         │
-        ▼ (AST Analysis & Type Propagation)
-Semantic Intermediate Representation
-        │
-        ▼ (Target Selector: Windows / Linux / macOS)
-Pure x86_64 FASM Assembly (No libc / No VM)
-        │
-        ▼ (Bundled FASM Modern SDK Assembler)
-Standalone Native Binary (.exe / .elf / .macho / .dll)
+        ▼  Slotted SSA/CFG IR (ir.py) + Verifier + Optimizer (ir_opt.py: CSE, folding, scalarization)
+   ┌────┴────────────────────────────────────────────────────────────────────┐
+   │ --profile pure-fasmg                      --profile compiled-python     │
+   ▼  (Zero external runtime)                  ▼  (Full CPython/PyPy C-ABI)  │
+PureFasmgBackend                            FasmgPythonBackend / AArch64Backend
+ • Win64 PE64 (kernel32 only)                • sys.meta_path native loader (zero .py site-packages in _runtime)
+ • Linux ELF64 (raw syscalls)                • Dynamic C-ABI resolver (CPython 3.8–3.16, No-GIL 3.13t–3.16t, PyPy 3.8–3.12)
+ • macOS Mach-O64                            • Sharded COFF64 -> PE64 + SEH .pdata/.xdata + persistent .obj cache
+ • Strict overflow (rc=2) / div0 (rc=3)      • ELF64 / ARM64 / Mach-O64 / Apple Silicon .app / Universal 0xCAFEBABE
+ • Function-scoped arena watermark reset     • Binary extensions (.pyd/.so), DLLs, assets, DWARF-4 & source maps
 ```
 
----
-
-## Selected native capabilities
-
-* **Next-Generation Architecture**:
-  * AST-to-x86_64 compilation for the supported native subset, with structured diagnostics.
-* **Version-aware compilation**:
-  * PEP 695 `type` aliases (`type Vector = list[int]`) and generic functions/classes (`def f[T](x: T):`).
-   * Native selected paths for `math.sumprod(p, q)`, `itertools.batched(seq, n)`,
-     and `os.cpu_count()`; each signature has its own tests and limits.
-  * Compile-time version folding: expressions like `sys.version_info >= (3, 14)` evaluate during compilation, pruning dead branches before emitting machine code.
-* **Dynamic Python Version Detection**:
-   * Inspects the host Python environment and emits supported version/platform constants.
-* **Beautiful Terminal Documentation**:
-  * Built-in `pyfasm docs` terminal renderer with auto-aligned box-drawing tables, framed code blocks, and clean typography.
-* **Expanded CLI Flags**:
-  * Added `--gui` / `-w` (Win32 GUI subsystem), `--console` / `-c` (console subsystem), `--python-version` / `--py-ver`, `--optimize` / `-O`, and `--verbose` / `-v`.
-* **Modernized Showcase Examples**:
-   * Examples cover selected OOP, GUI, REST and version-aware code paths; each API still has a separate support boundary.
-* **Full Changelog**: See [CHANGELOG.md](https://github.com/eminsk/pyfasm/blob/main/CHANGELOG.md) for full history.
-
----
-
-## What's New in v0.1.14: FASM Modern SDK Integration
-
-Starting with **v0.1.14**, PyFASM64 bundles and deeply integrates the **FASM Modern SDK** (`fasm-modern-sdk v1.73.36` and `fasmg v0.0.26`):
-
-1. **Self-Contained Compiler & Headers**:
-   - The official wheel packages contain all required FASM compiler binaries (`FASM.EXE`, `fasmg.exe`, `fasm.x64`, `fasm.darwin`, `fasm`) and standard Win64/Win32 includes (`win64a.inc`, `win32a.inc`, equates, macros).
-   - Zero configuration needed: no `INCLUDE` environment variable setup required.
-2. **Modern SDK Include Modules**:
-   - `ui_fluent.inc`: High-performance Modern Fluent Dark UI styling, owner-drawn controls, and smooth rounded cards.
-   - `json_fast.inc`: Native JSON parsing helpers.
-   - `net_https.inc`: Native WinINet/POSIX sockets HTTPS/TLS helpers.
-   - `data_structures.inc`: Dynamic array vectors, string buffers, and hash tables.
-   - `syntax_color.inc`: Lexical tokenization and realtime syntax highlighting engine.
-3. **Unicode & UTF-8 / UTF-16LE Engine**:
-   - Integrated native runtime conversion (`_pyfasm_utf8_to_wide`), eliminating Windows Mojibake.
-   - GUI control collision prevention: automatically reuses existing window handles to avoid duplicate controls.
-4. **Built-in Interactive Documentation**:
-   - View English documentation: `pyfasm docs`
-   - View Russian documentation: `pyfasm docs --ru`
-   - Open documentation in markdown viewer/browser: `pyfasm docs --open`
+For legacy FASM 1.73 single-subset workflows, **`--profile pure`** and **`pyfasm64 bundle`** remain supported with configurable **`--callback-policy=terminal|report`** across GUI, worker threads, and HTTP handlers.
 
 ---
 
@@ -93,137 +44,136 @@ Starting with **v0.1.14**, PyFASM64 bundles and deeply integrates the **FASM Mod
 ### 1. Installation
 
 ```bash
-# Recommended with uv:
 uv add pyfasm64
-
-# Or using standard pip:
+# or globally:
+uv tool install pyfasm64
+# or with pip:
 pip install pyfasm64
 ```
 
-### 2. Five-Second Compilation
+Wheels bundle all FASM 1.73 / FASM 2 (`fasmg`) compilers and includes (`FASM.EXE`, `fasmg.exe`, `fasm.x64`, `fasmg.x64`, `fasm.darwin`, `include/fasmg/`).
 
-Create a Python script `hello.py`:
-
-```python
-def main() -> int:
-    name: str = "World"
-    print(f"Hello, {name}! Compiled with PyFASM64.")
-    return 0
-```
-
-Compile and run directly to a 2.5 KB native binary:
+### 2. Compile Full Python Projects & Libraries (`--profile compiled-python`)
 
 ```bash
-uv run pyfasm64 compile hello.py --run
+# Validate syntax, target, and IR lowering strictly without assembling
+pyfasm64 check ./my_app --profile compiled-python --strict
+
+# Compile project + pure-Python packages + .pyd/.so extensions into native binary + _runtime
+pyfasm64 compile ./my_app --profile compiled-python -o dist/my_app.exe
+
+# Package into a single self-extracting executable or macOS Apple Silicon .app bundle
+pyfasm64 compile ./my_app --profile compiled-python --onefile -o dist/my_app.exe
+pyfasm64 compile ./my_app --profile compiled-python --target macos-arm64 --app-bundle --gui -o dist/MyApp
+```
+
+### 3. Zero-Runtime Standalone Executables (`--profile pure-fasmg`)
+
+```python
+# fast_math.py
+def floor_mix(n: int) -> int:
+    return (-n) // 3 + abs(-19)
+
+def main() -> int:
+    acc = 0
+    for i in range(1, 100):
+        acc += floor_mix(i)
+    print(acc)
+    return 0
+
+if __name__ == "__main__":
+    main()
+```
+
+```bash
+# Produces a ~3 KB standalone executable requiring no Python runtime (Win64 / Linux / macOS)
+pyfasm64 compile fast_math.py --profile pure-fasmg --run
+pyfasm64 compile fast_math.py --profile pure-fasmg --target linux -o fast_math.elf
 ```
 
 ---
 
 ## Command-Line Interface (`pyfasm64` / `pyfasm`)
 
-Both `pyfasm64` and `pyfasm` CLI commands are available:
+### `pyfasm64 compile <source> [OPTIONS]`
 
-### `pyfasm64 compile`
-
-```bash
-pyfasm64 compile <source> [OPTIONS]
-```
-
-| Option | Flag | Default | Description |
-| :--- | :--- | :--- | :--- |
-| `<source>` | | *required* | Path to Python file or project directory |
-| `--output` | `-o` | `<stem>.<ext>` | Output binary path (`.exe`, `.dll`, `.elf`, `.macho`) |
-| `--target` | | `win64` | Target platform: `win64`, `dll`, `linux`, `macos` |
-| `--gui` | `-w`, `--windowed` | *auto* | Force Win32 GUI windowed subsystem (no console window) |
-| `--console` | `-c` | *auto* | Force standard console subsystem |
-| `--python-version` | `--py-ver` | *host* | Target Python version (e.g. `3.14`, `3.15`) |
-| `--optimize` | `-O` | `False` | Enable assembly peephole optimizations |
-| `--verbose` | `-v` | `False` | Verbose compilation diagnostics |
-| `--run` | | `False` | Execute binary immediately upon compilation |
-| `--icon` | | `None` | Path to `.ico` for Windows PE `.rsrc` icon embedding |
-| `--strict` | | `False` | Promote compiler warnings to errors; unresolved symbols already fail without this flag |
-| `--export-fasm` | `-f` | `None` | Export self-contained FASM project with build scripts |
-| `--no-asm` | | `False` | Clean intermediate assembly files after build |
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `<source>` | *required* | Path to `.py` entry file or project directory |
+| `--profile` | `pure` | `compiled-python` (Full Python Dual-ABI IR), `pure-fasmg` (zero-runtime checked IR), or `pure` (legacy FASM 1.73) |
+| `-o`, `--output` | `<stem>.<ext>` | Output binary path (`.exe`, `.dll`, `.elf`, `.macho`, `.bin`) |
+| `--target` | `win64` | `win64`, `dll`, `linux`, `linux-arm64`, `macos`, `macos-arm64`, `macos-universal`, `apple`, `myos` |
+| `--onefile` | `False` | Single self-extracting executable in `--profile compiled-python` |
+| `--app-bundle` | `False` | Package `macos` / `macos-arm64` / `macos-universal` output as a `.app` bundle |
+| `--python` | *host* | Explicit target Python / No-GIL / PyPy interpreter for `--profile compiled-python` |
+| `--no-stdlib` | `False` | Skip staging CPython `Lib`/`DLLs` when a host runtime is present |
+| `--no-compile-packages` | `False` | Skip AOT compiling pure-Python `site-packages` dependencies |
+| `--callback-policy` | `terminal` | `terminal` (abort on unhandled GUI/thread/HTTP exception) or `report` (stderr report + safe return / HTTP 500) |
+| `--gui` / `--console` | *auto* | Select Win32 GUI (`-w`) or console (`-c`) subsystem |
+| `-O`, `--optimize` | `False` | Enable assembly peephole optimizations (`--profile pure`) |
+| `--icon` | `None` | Path to `.ico` icon file |
+| `--strict` | `False` | Promote warnings to errors |
+| `--run` | `False` | Run the compiled binary immediately |
 
 ### Auxiliary Commands
 
-* **`pyfasm64 check <source> [--strict]`**: Run syntax, semantic, and type diagnostics without generating machine code.
-* **`pyfasm64 emit-asm <source> [-o out.asm]`**: Emit readable, commented x86-64 FASM assembly to stdout or file.
-* **`pyfasm64 bundle <project_dir> -o App.exe`**: Bundle entire multi-file project into a single native executable.
-* **`pyfasm64 clean [--apps | --all]`**: Clean local build artifacts and global caches.
-* **`pyfasm64 docs [--ru] [--open]`**: Interactive documentation viewer in terminal or browser.
+* **`pyfasm64 check <source> [--profile ...] [--target ...] [--strict]`**: Validate syntax (`E1001`), targets (`E1003`), and backend IR lowering (`E2001`–`E3001`) without assembling.
+* **`pyfasm64 emit-asm <source> [--profile ...] [--target ...] [--callback-policy ...] [-o out.asm]`**: Emit `fasmg` / FASM assembly or AArch64 `.s` listing for all profiles.
+* **`pyfasm64 bundle <project_dir> -o App.exe [--include-venv] [--dir-mode]`**: Package existing environments behind a native FASM bootstrapper.
+* **`pyfasm64 clean [path] [--all | --apps | --dry-run]`**: Purge local `asm/` artifacts and `%LOCALAPPDATA%\pyfasm` / `obj_cache`.
+* **`pyfasm64 docs [--ru] [--open]`**: Open built-in documentation in terminal or browser.
 
 ---
 
-## Supported Ecosystem & Features
+## Verified Compatibility, Ecosystems & Benchmarks (Windows x64)
 
-| Domain | Supported Features & Libraries | Native Implementation |
+### 1. Python Runtime Matrix (`--profile compiled-python`, `18/18 passed`)
+
+| Runtime Family | Verified Versions (Windows x64 Native Execution) | Resolution & ABI Details |
 | :--- | :--- | :--- |
-| **Desktop GUI** | `tkinter`, `customtkinter`, `PyQt5`, `PyQt6`, `flet` | Native Win32 GDI controls, Dark Fluent styling, dynamic layout, Edit message routing |
-| **2D Games** | Selected `pygame` APIs (`display`, `event`, `draw`, `Rect`, `Clock`, `font`) | Target-specific graphics adapter |
-| **Web & APIs** | `fastapi`, `uvicorn` (`@app.get`, `@app.post`, JSON payloads) | High-throughput Winsock2 HTTP/1.1 server, RFC-8259 JSON parser |
-| **Version-aware features** | Selected `TypeAlias`, generic syntax, `sumprod`, `batched`, `cpu_count` | Compile-time branch evaluation and target-specific adapters |
-| **Experimental native threads** | `spawn_thread`, `wait_thread`, `atomic_add`, `atomic_sub` | Target-specific thread/atomic adapters; concurrency safety is not a blanket No-GIL guarantee |
-| **Object Orientation** | `class`, `super()`, `@property`, `@staticmethod`, `@classmethod` | Polymorphic virtual method tables, class tags, reflected dunders (`__radd__`, etc.) |
-| **Memory & Buffers** | `alloc_memory`, `free_memory`, `buf[i]` | Direct OS page allocation (`VirtualAlloc` / `sys_mmap`), raw pointer indexing |
+| **CPython** | `3.8`, `3.9`, `3.10`, `3.11`, `3.12`, `3.13`, `3.14`, `3.15`, `3.16` | Dynamic symbol table, `PyObject_Vectorcall` / fallback, `PyObject_RichCompare` `NaN` parity |
+| **Free-Threaded (`No-GIL`)** | `3.13t`, `3.14t`, `3.15t`, `3.16t` | `python3XXt` DLL/SO detection, `pyfasm_py_gil_disabled` flag, atomic/C-ABI refcounting |
+| **PyPy** | `3.8`, `3.9`, `3.10`, `3.11`, `3.12` | `PyPy*` symbol fallback, `PyPyRun_StringFlags`, `lib_pypy` staging |
+
+### 2. Unchanged Third-Party Ecosystems (`Python 3.12.16`, `src/` deleted, zero `site-packages` `.py` in `_runtime`)
+
+| Library | Build Composition | Incremental Cache & Execution Result |
+| :--- | :--- | :--- |
+| **`customtkinter 6.0.0`** | `72` modules, `13` assets, `5` DLLs (`4` COFF64 shards) | Native widget creation + theme check passed (`rc=0`) |
+| **`numpy 2.5.5`** | `427` modules, `19` `.pyd`, `241` assets, `5` DLLs (`30` shards) | Cold `392.77s` -> warm entry-edit rebuild **`110.41s`** (**~3.56x faster**, `31/31` shards cached); SVD/matmul verified (`rc=0`) |
+| **`pygame 2.6.1`** | `600` modules, `60` `.pyd`, `584` assets, `16` DLLs (`38` shards) | Immediate reuse of `28` cached stdlib/shared shards; Surface draw + Font render verified (`rc=0`) |
+
+### 3. Benchmarks (`Windows x64`, `CPython 3.15.2`, median of 5 runs after warmup)
+
+| Benchmark | CPython `3.15.2` | `--profile compiled-python` | `--profile pure-fasmg` | Binary Size (`pure-fasmg`) |
+| :--- | :---: | :---: | :---: | :---: |
+| **`startup_noop`** | `38.54 ms` | `28.75 ms` | **`4.00 ms`** (~9.6x) | `3 072 B` |
+| **`sum_int_loop`** (5M) | `331.25 ms` | `35.41 ms` (~9.4x) | **`12.70 ms`** (~26.1x) | `3 072 B` |
+| **`sum_float_loop`** (5M) | `250.27 ms` | `42.87 ms` (~5.8x) | **`19.29 ms`** (~13.0x) | `3 072 B` |
+| **`call_loop`** (3M) | `452.98 ms` | `42.93 ms` (~10.6x) | **`18.63 ms`** (~24.3x) | `3 584 B` |
 
 ---
 
-## Platform targets and validation scope
+## Verification & Platform Matrix
 
-| Architectural Aspect | Windows x86-64 | Linux x86-64 | Apple macOS x86-64 |
-| :--- | :--- | :--- | :--- |
-| **Binary Format** | PE32+ (PE64) Console / GUI / DLL | ELF64 Executable (Type 3) | Mach-O 64 (`MH_MAGIC_64`) |
-| **ABI Calling Convention** | Microsoft x64 ABI (Shadow Space) | System V AMD64 ABI | System V AMD64 ABI |
-| **Kernel Interface** | Win32 API (`kernel32.dll`, `user32.dll`) | Direct Linux Kernel Syscalls | Direct Darwin BSD Syscalls |
-| **Release validation** | Required Windows native suite | Conda native differential smoke | Conda native differential smoke on Intel runner |
-
-The Linux and macOS rows describe target formats, not universal portability.
-The release workflow executes the generated ELF64 and x86_64 Mach-O binaries on
-their matching x86_64 runners. Apple ARM64 and universal binaries are not
-claimed.
-
----
-
-## Performance
-
-No comparative performance claim is part of the release contract yet. Measure
-the exact source, host interpreter, target OS and compiler options before
-publishing a benchmark.
-
----
-
-## Verification & Testing
-
-The required release checks are intentionally narrower than the install range:
-
-```bash
-uv run pytest
-```
-
-* **Required host suite**: Windows x64 CPython 3.15.
-* **Native target smoke**: Conda-installed package on Linux x86_64 and Intel
-  macOS x86_64, executing generated ELF64/Mach-O binaries and comparing them
-  with CPython.
-* **Experimental hosts**: CPython 3.8/3.12, free-threaded builds and PyPy are
-  available only through the manually dispatched experimental workflow until
-  their failures and platform differences are resolved.
-* A green assembly check without executing the target binary is not a release
-  qualification.
+* **Windows x64 Host Verification:** **`1008 passed, 5 skipped`** via `uv run pytest` (1 macOS Mach-O skip on Windows host + 4 local missing demo fixture files in `test_ui_analyzer.py`), covering all IR optimizer passes, PE64 `.pdata`/`.xdata` unwind tables, incremental shard cache, 50k iteration refcount/RSS checks, 8-thread concurrency, callback policies, and differential CPython parity.
+* **Linux, Intel macOS & Apple Silicon:** Structural binary generation (`ELF64 x64/ARM64`, `Mach-O64`, 16 KB-aligned `macos-arm64` + SHA-256 `LC_CODE_SIGNATURE`, `macos-universal`, `.app`, `DWARF-4`) is verified locally; native runner execution on `ubuntu-latest`, `macos-15` (ARM64), and `macos-15-intel` is configured in [`.github/workflows/ci-cross-os.yml`](https://github.com/eminsk/pyfasm/blob/main/.github/workflows/ci-cross-os.yml). See [Compatibility Matrix](https://github.com/eminsk/pyfasm/blob/main/docs/COMPATIBILITY_MATRIX.md) for the exact per-operation contract.
 
 ---
 
 ## Documentation
 
-Comprehensive architecture, language, and CLI documentation is available in [`docs/`](https://github.com/eminsk/pyfasm/blob/main/docs/INDEX.md):
+Full guides are available online at [**eminsk.github.io/pyfasm64.html**](https://eminsk.github.io/pyfasm64.html) and in [`docs/`](https://github.com/eminsk/pyfasm/blob/main/docs/INDEX.md):
 
-* 📘 [Documentation Hub](https://github.com/eminsk/pyfasm/blob/main/docs/INDEX.md) — Main index and overview.
-* 🚀 [Getting Started Guide](https://github.com/eminsk/pyfasm/blob/main/docs/GETTING_STARTED.md) — Setup, builds, and packaging.
-* 📖 [Language Reference](https://github.com/eminsk/pyfasm/blob/main/docs/LANGUAGE_REFERENCE.md) — Supported syntax, types, and stdlib.
-* ⚙️ [CLI & Python API](https://github.com/eminsk/pyfasm/blob/main/docs/CLI_AND_API.md) — Options, flags, and programmatic API.
-* 🔍 [Diagnostics & Error Catalog](https://github.com/eminsk/pyfasm/blob/main/docs/ERRORS.md) — Compiler error codes (`E1001`–`E4002`).
-* 🏗️ [Architecture & ABI Internals](https://github.com/eminsk/pyfasm/blob/main/docs/ARCHITECTURE.md) — FASM backend and memory layouts.
-* 🇷🇺 [Руководство пользователя (Russian Guide)](https://github.com/eminsk/pyfasm/blob/main/docs/GUIDE_RU.md) — Документация на русском языке.
+* 📘 [Documentation Hub](https://github.com/eminsk/pyfasm/blob/main/docs/INDEX.md) — Main documentation index.
+* 🚀 [Getting Started Guide](https://github.com/eminsk/pyfasm/blob/main/docs/GETTING_STARTED.md) — Installation, profiles, single-file, multi-package projects, and `.dll` builds.
+* ✅ [Compatibility Matrix & Audit](https://github.com/eminsk/pyfasm/blob/main/docs/COMPATIBILITY_MATRIX.md) — Operations, targets, Python `3.8–3.16`/`No-GIL`/`PyPy`, `--callback-policy`, and `N01–N04` audit.
+* 📖 [Language Reference](https://github.com/eminsk/pyfasm/blob/main/docs/LANGUAGE_REFERENCE.md) — Supported syntax, OOP, dunders, and stdlib.
+* ⚙️ [CLI & Python API](https://github.com/eminsk/pyfasm/blob/main/docs/CLI_AND_API.md) — Complete CLI flags and `PyFasmCompiler` API.
+* 🔍 [Diagnostics & Error Catalog](https://github.com/eminsk/pyfasm/blob/main/docs/ERRORS.md) — Diagnostic codes (`E1001`–`E4002`).
+* 🏗️ [Architecture & ABI Internals](https://github.com/eminsk/pyfasm/blob/main/docs/ARCHITECTURE.md) — Dual-ABI SSA IR, `fasmg`, COFF64 `.pdata`/`.xdata` linker, and `AArch64Backend`.
+* 🗺️ [Native Roadmap (RU)](https://github.com/eminsk/pyfasm/blob/main/docs/ROADMAP_NATIVE_RU.md) — Detailed engineering roadmap (`G0–G6`) and release quality gates.
+* 🇷🇺 [Руководство пользователя (Russian Guide)](https://github.com/eminsk/pyfasm/blob/main/docs/GUIDE_RU.md) — Подробное руководство на русском языке.
 
 ---
 

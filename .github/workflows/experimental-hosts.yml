@@ -15,8 +15,24 @@ jobs:
             python: "3.8"
           - name: CPython 3.12
             python: "3.12"
+          - name: CPython 3.13
+            python: "3.13"
+          - name: CPython 3.13 free-threaded
+            python: "3.13t"
+          - name: CPython 3.14
+            python: "3.14"
+          - name: CPython 3.14 free-threaded
+            python: "3.14t"
           - name: CPython 3.15 free-threaded
             python: "3.15t"
+          - name: CPython 3.16
+            python: "3.16"
+          - name: CPython 3.16 free-threaded
+            python: "3.16t"
+          - name: PyPy 3.8
+            python: pypy3.8
+          - name: PyPy 3.10
+            python: pypy3.10
           - name: PyPy 3.12
             python: pypy3.12
     steps:
@@ -32,3 +48,20 @@ jobs:
         env:
           PYTHONUTF8: "1"
         run: uv run --locked --python ${{ matrix.python }} pytest -q
+
+  linux-cross-ir:
+    name: Ubuntu Linux Cross-OS IR & ELF64 Suite
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Run IR, ELF64, Mach-O64, AArch64, and pure-fasmg checks
+        env:
+          PYTHONUTF8: "1"
+        run: uv run --locked --python 3.12 pytest -q tests/test_fasmg_ir_prototype.py tests/test_ir_optimizer_and_cross_os.py tests/test_advanced_compiler_features.py

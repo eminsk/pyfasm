@@ -1,7 +1,7 @@
 """
-PyFASM: Python-to-FASM x64 compiler for a checked native subset.
+PyFASM: Dual-ABI Python-to-FASM native AOT compiler & project bundler.
 """
-__version__ = "2.6.0"
+__version__ = "2.7.0"
 
 from pyfasm.compiler import PyFasmCompiler
 from pyfasm.bundler import ProjectBundler

@@ -161,3 +161,57 @@ GUI exception recovery and reporting hooks remain unsupported.
 
 * **Inline Icon Embedding (`src/pyfasm/icon_resource.py`)**: parses multi-resolution `.ico` containers in Python and emits `RT_ICON` and `RT_GROUP_ICON` bytes directly via FASM `db`/`dw`/`dd`, avoiding FASM assembly-time `file icon_file:offset,size` reads that fail on cross-platform macOS FASM builds.
 * **PE64 DLL `.reloc`**: emits a non-empty fixup section (`if $=$$ / dd 0, 8 / end if`) in both `generate()` and `generate_modular()` so Windows `LoadLibrary` / Python `ctypes` can relocate and load multiple PyFASM64 DLLs simultaneously in one process.
+
+---
+
+## 5. Dual-ABI Native Compiler Architecture (SSA/CFG IR + `fasmg` / FASM 2 + AArch64)
+
+Alongside the frozen legacy `--profile pure` AST backend (`codegen_x64.py` + `runtime_win64*.py`), PyFASM implements a staged multi-profile native compiler built on a typed Dual-ABI SSA/CFG IR (`src/pyfasm/ir.py`, `src/pyfasm/ir_opt.py`) and FASM 2 (`fasmg` from `fasm-modern-sdk`, `include/fasmg/`), plus a dedicated AArch64 native binary emitter (`src/pyfasm/aarch64_backend.py`):
+
+```text
+  Python Project (.py / site-packages / .pyd/.so / assets & DLLs)
+              │
+              ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │ Package Engine & Project Graph (`package_engine.py`, `project_compiler.py`)
+  │  • COMPILED_FASM: project modules + pure-Python packages -> IR      │
+  │  • EXTENSION_BINARY: native .pyd/.so + PE/ELF/Mach-O DLL/rpath scan │
+  │  • DATA_AND_ASSETS: package assets (`customtkinter`, `pygame`, Tcl) │
+  └───────────┬─────────────────────────────────────────────────────────┘
+              │
+              ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │ Dual-ABI SSA / CFG IR + Verifier (`ir.py`) & Optimizer (`ir_opt.py`)│
+  │  • Unboxed scalars: INT64, FLOAT64, BOOL                            │
+  │  • Boxed Python ABI: PYOBJ (`PyObject *` + NEW_REF / BORROWED tracking)
+  │  • Constant folding, copy propagation, CSE/DCE, box/unbox fusion    │
+  └───────────┬──────────────────────────┬──────────────────────────────┘
+              │ `--profile pure-fasmg`   │ `--profile compiled-python`
+              ▼ (zero Python runtime)    ▼ (CPython/PyPy C-ABI + meta_path)
+  ┌──────────────────────────┐  ┌───────────────────────────────────────┐
+  │ `pure_fasmg_backend.py`  │  │ `fasmg_backend.py` + `native_linker.py` │
+  │ • PE64 / ELF64 / Mach-O64│  │ • PE64 / MS64 COFF shards -> PE64 link  │
+  │ • Overflow trap (rc=2),  │  │ • ELF64 x86-64 / Mach-O64 x86-64 + DWARF4
+  │   div0 (rc=3), arena(rc=4)│ │ • `aarch64_backend.py`: Linux ARM64 ELF64,
+  │ • Win64 4KB stack probe  │  │   macOS ARM64 Mach-O (`LC_CODE_SIGNATURE`),
+  └──────────────────────────┘  │   Universal `0xCAFEBABE` & `.app` bundle│
+                                └───────────────────────────────────────┘
+```
+
+### Key Implemented Components
+
+1. **Three Explicit Compilation Profiles & Unified CLI (`cli.py`, `compiler.py`, [COMPATIBILITY_MATRIX.md](COMPATIBILITY_MATRIX.md))**:
+   - **`--profile compiled-python` (`ProjectCompiler`)**: Compiles the application and pure-Python `site-packages` via slotted SSA/CFG IR (`ir.py`) and optimizer passes (`ir_opt.py` — constant folding, algebraic strength reductions, local SSA CSE, DCE, box/unbox scalarization) into native machine code loaded in-process via a compiled `sys.meta_path` Finder/Loader (`_pyfasm_mp_find_spec` / `_pyfasm_mp_exec_module` on both x86-64 and AArch64) with no project or third-party `.py` source files remaining in `_runtime`, while loading native `.pyd`/`.so` extensions cleanly (`onedir`, `--onefile`, `.app`).
+   - **`--profile pure-fasmg` (`PureFasmgBackend`)**: Produces standalone binaries (`kernel32.dll`-only on Win64, direct syscalls on Linux, `libSystem.B.dylib` on macOS) with zero external Python runtime, exact Python floor division (`//` & `%`) including `INT64_MIN // -1 -> OverflowError (exit 2)`, division-by-zero checks (`exit 3`), IEEE-754 `NaN`/`inf`/`-0.0` handling, scalar intrinsics (`abs`/`min`/`max`/`int`/`float`/`bool`/`**`), function-scoped arena watermark reset (`exit 4` on exhaustion), and Win64 guard-page probing.
+   - **`--profile pure` (`codegen_x64.py` + `runtime_callback_checks.py`)**: Frozen legacy FASM 1 x64 AST codegen kept for backward compatibility, extended with `--callback-policy=terminal|report` across GUI (`_pyfasm_invoke_cb`), worker thread (`_pyfasm_checked_thread_start`), and HTTP (`szHttp500Resp`) boundaries.
+   - **Command Parity**: `check`, `compile`, and `emit-asm` share unified `--profile`, `--target`, `--callback-policy`, and `E1001`–`E3001` diagnostics.
+
+2. **Version-Portable C-ABI & Runtime Guarantees (`fasmg_backend.py`)**:
+   - **Dynamic Symbol Resolution (`pyapi_resolve_table`)**: Resolves CPython and PyPy C-API symbols at runtime (with `PyPy*` fallback via `_pyapi_alt_symbol`, `PyObject_RichCompare` + `PyObject_IsTrue` for exact IEEE-754 `NaN` equality, and compatibility shims in `_pyfasm_post_resolve_compat`), verified by native execution across **CPython 3.8–3.16**, **No-GIL 3.13t–3.16t**, and **PyPy 3.8–3.12** on Windows x64.
+   - **Real Python Callables & Frame-Safe Bootstrapping**: Compiled functions are wrapped into real `types.FunctionType` objects preserving positional-only `/`, `*args`, `**kwargs`, defaults, and `__doc__`; wrapper builder compilation uses `PyRun_StringFlags` / `PyPyRun_StringFlags` so PyPy does not dereference a null frame during bootstrap.
+   - **Win64 4 KB Stack Guard-Page Probing (`emit_stack_probe_sub`)**: Functions in both `--profile compiled-python` and `--profile pure-fasmg` whose local stack frame exceeds `4096` bytes emit an inline downward page-touch probe (`cmp dword [r10], 0` per 4 KB step + `cmp dword [rsp], 0`) before saving callee-saved registers, preventing Windows guard-page skip crashes (`0xC0000005`) on large modules (e.g., `pygame.colordict`).
+   - **Sharded PE64 Compilation, `.pdata`/`.xdata` Unwind & Persistent Cache (`native_linker.py`, `project_compiler.py`)**: Projects exceeding the shard threshold (`1200` functions by default) switch to parallel `MS64 COFF` shard assembly placing third-party/stdlib modules in leading shards and volatile project modules in trailing shards, linked in-process via `link_coff64_objects_to_pe64` with full PE64 `.pdata`/`.xdata` `UNWIND_INFO` tables (`DataDirectory[3]` `EXCEPTION_TABLE`) and content-addressed `.obj` persistence under `PYFASM_OBJ_CACHE`.
+
+3. **Tracebacks, Source Maps & Cross-OS Formats**:
+   - **Debugging Telemetry**: Emits live CPython traceback frames via `_PyTraceback_Add`, companion `.pyfasm.map.json` Python-to-ASM source maps, and `.debug_line` / `.debug_info` / `.debug_abbrev` / `.debug_str` **DWARF-4** sections in ELF64 and Mach-O64 outputs.
+   - **AArch64 & Apple Silicon (`aarch64_backend.py`)**: Complete `sys.meta_path` Finder/Loader, `_runtime` path resolution, `Py_FinalizeEx` shutdown, `PyObject_RichCompare` + 32-bit flag checks (`cmp32_imm`), and emitters for `linux-arm64` ELF64 (`EM_AARCH64`), 16 KB-aligned `macos-arm64` Mach-O (`CPU_TYPE_ARM64` + SHA-256 `LC_CODE_SIGNATURE`), `macos-universal` (`0xCAFEBABE`), and `.app` bundles (`Info.plist`). Cross-OS execution workflows for Linux (`ubuntu-latest`), Apple Silicon (`macos-15`), and macOS Intel (`macos-15-intel`) are defined in [`.github/workflows/ci-cross-os.yml`](../.github/workflows/ci-cross-os.yml).

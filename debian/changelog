@@ -1,3 +1,11 @@
+python3-pyfasm64 (2.7.0-1) stable; urgency=medium
+
+  * Dual-ABI SSA/CFG IR + fasmg + AArch64Backend architecture across --profile compiled-python, pure-fasmg, and pure.
+  * Support CPython 3.8-3.16, Free-Threaded No-GIL 3.13t-3.16t, PyPy 3.8-3.12, and unchanged customtkinter/numpy/pygame builds.
+  * Add Win64 PE64 .pdata/.xdata SEH unwind tables, library-first shard .obj cache, PyObject_RichCompare NaN parity, and --callback-policy=terminal|report.
+
+ -- eminsk <M_N_N@tut.by>  Mon, 14 Dec 2026 02:00:00 +0000
+
 python3-pyfasm64 (2.6.0-1) stable; urgency=medium
 
   * Add qualified multi-module project imports, aliases, package initializers and cycle guards.
