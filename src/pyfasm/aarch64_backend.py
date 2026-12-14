@@ -972,8 +972,15 @@ class AArch64Backend:
 
     def _collect_all_slot_ids(self, fn: ir.IRFunction) -> Tuple[List[int], List[int]]:
         """Collect all non-register-allocated value IDs and owned PYOBJ value IDs."""
+        from pyfasm import ir_opt as _ir_opt
+
         all_ids: Set[int] = set()
         pyobj_ids: Set[int] = set()
+        for s in fn.slots:
+            if s.slot_id >= 0:
+                all_ids.add(s.slot_id)
+                if s.ir_type == ir.IRType.PYOBJ:
+                    pyobj_ids.add(s.slot_id)
         for p in fn.params:
             if p.slot_id >= 0:
                 all_ids.add(p.slot_id)
@@ -981,17 +988,16 @@ class AArch64Backend:
                     pyobj_ids.add(p.slot_id)
         for blk in fn.blocks.values():
             for inst in blk.instructions:
-                if hasattr(inst, "dst"):
-                    d = getattr(inst, "dst")
-                    if isinstance(d, ir.IRValue) and d.slot_id >= 0:
+                for d in _ir_opt._inst_extra_defs(inst):
+                    if d.slot_id >= 0:
                         all_ids.add(d.slot_id)
                         if d.ir_type == ir.IRType.PYOBJ:
                             pyobj_ids.add(d.slot_id)
-                if isinstance(inst, ir.FetchException):
-                    for d in (inst.exc_type, inst.exc_val, inst.exc_tb):
-                        if d.slot_id >= 0:
-                            all_ids.add(d.slot_id)
-                            pyobj_ids.add(d.slot_id)
+                for rv in _ir_opt._inst_reads(inst):
+                    if rv.slot_id >= 0:
+                        all_ids.add(rv.slot_id)
+                        if rv.ir_type == ir.IRType.PYOBJ:
+                            pyobj_ids.add(rv.slot_id)
         for p in _abi_params(fn):
             if p.slot_id >= 0:
                 all_ids.add(p.slot_id)
@@ -4375,7 +4381,7 @@ class AArch64Backend:
         asm.adrp_add(19, "_pyfasm_bytes_init_table")
         asm.label(".bic_bytes_lp")
         asm.ldr(0, 19, 0)
-        asm.cbz(0, ".bic_ok")
+        asm.cbz(0, ".bic_scalars")
         asm.ldr(20, 19, 16)
         asm.ldr(_SCR0, 20, 0)
         asm.cbnz(_SCR0, ".bic_bytes_next")

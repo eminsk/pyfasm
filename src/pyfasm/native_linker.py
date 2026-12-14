@@ -27,6 +27,7 @@ _WIN64_DLL_IMPORTS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
             "ExitProcess",
             "GetCommandLineW",
             "GetEnvironmentVariableW",
+            "GetFileAttributesW",
             "GetModuleFileNameW",
             "GetProcAddress",
             "LoadLibraryExW",

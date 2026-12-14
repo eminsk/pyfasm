@@ -613,7 +613,7 @@ def verify_compiler_selfcheck(
                         "optimizer",
                         "fail",
                         "Optimized and unoptimized output diverge",
-                        f"unopt={u_res.stdout}\nexpected={expected_out}\nerr={u_res.stderr}",
+                        f"rc={u_res.returncode}\nunopt={u_res.stdout}\nexpected={expected_out}\nerr={u_res.stderr}",
                     )
                 )
 

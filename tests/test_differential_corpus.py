@@ -395,8 +395,9 @@ def work_iter(sentinel: object, i: int) -> int:
 
 def main() -> int:
     sentinel = object()
+    has_rc = hasattr(sys, "getrefcount")
     gc.collect()
-    base_rc = sys.getrefcount(sentinel)
+    base_rc = sys.getrefcount(sentinel) if has_rc else 0
     # Warmup
     for i in range(2000):
         work_iter(sentinel, i)
@@ -407,7 +408,7 @@ def main() -> int:
     for i in range(50000):
         total += work_iter(sentinel, i)
     gc.collect()
-    end_rc = sys.getrefcount(sentinel)
+    end_rc = sys.getrefcount(sentinel) if has_rc else 0
     end_rss = rss_bytes()
     rss_delta_mb = (end_rss - base_rss) / (1024 * 1024) if base_rss > 0 else 0.0
     print("OK", total, end_rc - base_rc, rss_delta_mb < 16.0)

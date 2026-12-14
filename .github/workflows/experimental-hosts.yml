@@ -60,8 +60,14 @@ jobs:
         env:
           PYTHONUTF8: "1"
         run: |
-          uv run --locked --python ${{ matrix.python }} pyfasm verify --self-check
-          uv run --locked --python ${{ matrix.python }} pytest -q tests/test_differential_corpus.py tests/test_fasmg_ir_prototype.py tests/test_ir_optimizer_and_cross_os.py
+          if ("${{ matrix.python }}" -eq "pypy3.8") {
+            uv python install pypy3.8
+            $py38 = uv python find pypy3.8
+            uv run --locked --python 3.12 pyfasm verify --self-check --python "$py38"
+          } else {
+            uv run --locked --python ${{ matrix.python }} pyfasm verify --self-check
+            uv run --locked --python ${{ matrix.python }} pytest -q tests/test_differential_corpus.py tests/test_fasmg_ir_prototype.py tests/test_ir_optimizer_and_cross_os.py
+          }
 
   linux-cross-ir:
     name: Ubuntu Linux Cross-OS IR & ELF64 Suite

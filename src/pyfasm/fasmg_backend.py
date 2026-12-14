@@ -135,6 +135,8 @@ _PYAPI_OPT_SYMBOLS: Tuple[str, ...] = (
     "PyObject_CallNoArgs",
     "PyObject_CallOneArg",
     "PyRun_StringFlags",
+    "Py_UTF8Mode",
+    "Py_SetPythonHome",
     "_PyTraceback_Add",
     "rpython_startup_code",
     "pypy_setup_home",
@@ -5835,13 +5837,13 @@ class FasmgPythonBackend:
                 if uses_coro
                 else []
             ),
-            "    xor eax, eax",
+            "    xor ebx, ebx",
             "    jmp .ift_done",
             ".ift_drop_reg:",
             f"    mov {a0}, r14",
             "    call qword [pyapi_Py_DecRef]",
             ".ift_err:",
-            "    mov eax, -1",
+            "    mov ebx, -1",
             ".ift_done:",
             f"    mov {a0}, qword [rbp - 56]",
             "    call _pyfasm_xdecref",
@@ -5849,6 +5851,7 @@ class FasmgPythonBackend:
             "    call _pyfasm_xdecref",
             f"    mov {a0}, qword [rbp - 40]",
             "    call _pyfasm_xdecref",
+            "    mov eax, ebx",
             "    lea rsp, [rbp - 32]",
             "    pop r14",
             "    pop r13",
@@ -6510,8 +6513,13 @@ class FasmgPythonBackend:
             "    mov rcx, rbx",
             "    call qword [pyapi_Py_DecRef]",
         ]
+        win_pre = self._emit_win64_pre_init(python_dll)
         boot_lines = self._emit_python_boot_and_run(
-            info, emit_sys_exe_and_argv=win_sys_argv, rt_dir_label="pyfasm_rt_dir_w", rt_dir_is_wide=True
+            info,
+            emit_sys_exe_and_argv=win_sys_argv,
+            rt_dir_label="pyfasm_rt_dir_w",
+            rt_dir_is_wide=True,
+            posix_pre_init=win_pre,
         )
         ro_lines, rw_lines = self._emit_program_tables_and_bss(info)
 
@@ -6683,6 +6691,7 @@ class FasmgPythonBackend:
             "align 2",
             "pyfasm_exe_path_w rw 1024",
             "pyfasm_rt_dir_w rw 1024",
+            "pyfasm_pyhome_w rw 1024",
             "",
             "section '.idata' import data readable writeable",
             "    library kernel32, 'KERNEL32.DLL', shell32, 'SHELL32.DLL'",
@@ -6690,6 +6699,7 @@ class FasmgPythonBackend:
             "        ExitProcess, 'ExitProcess', \\",
             "        GetCommandLineW, 'GetCommandLineW', \\",
             "        GetEnvironmentVariableW, 'GetEnvironmentVariableW', \\",
+            "        GetFileAttributesW, 'GetFileAttributesW', \\",
             "        GetModuleFileNameW, 'GetModuleFileNameW', \\",
             "        GetProcAddress, 'GetProcAddress', \\",
             "        LoadLibraryExW, 'LoadLibraryExW', \\",
@@ -6800,8 +6810,13 @@ class FasmgPythonBackend:
             "    mov rcx, rbx",
             "    call qword [pyapi_Py_DecRef]",
         ]
+        win_pre = self._emit_win64_pre_init(python_dll)
         boot_lines = self._emit_python_boot_and_run(
-            info, emit_sys_exe_and_argv=win_sys_argv, rt_dir_label="pyfasm_rt_dir_w", rt_dir_is_wide=True
+            info,
+            emit_sys_exe_and_argv=win_sys_argv,
+            rt_dir_label="pyfasm_rt_dir_w",
+            rt_dir_is_wide=True,
+            posix_pre_init=win_pre,
         )
         ro_lines, rw_lines = self._emit_program_tables_and_bss(info)
 
@@ -6955,6 +6970,7 @@ class FasmgPythonBackend:
             "align 2",
             "pyfasm_exe_path_w rw 1024",
             "pyfasm_rt_dir_w rw 1024",
+            "pyfasm_pyhome_w rw 1024",
         ]
 
         def_lbl_re = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*):")
@@ -6982,6 +6998,7 @@ class FasmgPythonBackend:
             "ExitProcess",
             "GetCommandLineW",
             "GetEnvironmentVariableW",
+            "GetFileAttributesW",
             "GetModuleFileNameW",
             "GetProcAddress",
             "LoadLibraryExW",
@@ -7267,6 +7284,158 @@ class FasmgPythonBackend:
         ]
         return dl_resolve, sys_argv
 
+    def _emit_win64_pre_init(self, python_dll: Path) -> List[str]:
+        """Configure `Py_UTF8Mode` (`PYTHONUTF8=1`) and `Py_SetPythonHome` before `Py_InitializeEx`."""
+        env_utf8_w = self._wstr("PYTHONUTF8")
+        env_home_w = self._wstr("PYTHONHOME")
+        lib_os_w = self._wstr("Lib\\os.py")
+        pybase_dir = python_dll.parent
+        pybase_w = self._wstr(str(pybase_dir))
+        pybase_os_w = self._wstr(str(pybase_dir / "Lib" / "os.py"))
+        return [
+            "    mov rax, qword [pyapi_opt_Py_UTF8Mode]",
+            "    test rax, rax",
+            "    jz .w_after_utf8",
+            f"    lea rcx, [{env_utf8_w}]",
+            "    lea rdx, [rbp - 2080]",
+            "    mov r8d, 16",
+            "    call qword [GetEnvironmentVariableW]",
+            "    cmp eax, 1",
+            "    jne .w_after_utf8",
+            "    cmp word [rbp - 2080], 0x0031",
+            "    jne .w_after_utf8",
+            "    mov rax, qword [pyapi_opt_Py_UTF8Mode]",
+            "    mov dword [rax], 1",
+            ".w_after_utf8:",
+            "    mov rax, qword [pyapi_opt_Py_SetPythonHome]",
+            "    test rax, rax",
+            "    jz .w_home_done",
+            f"    lea rcx, [{env_home_w}]",
+            "    lea rdx, [rbp - 2080]",
+            "    mov r8d, 4",
+            "    call qword [GetEnvironmentVariableW]",
+            "    test eax, eax",
+            "    jnz .w_home_done",
+            "    ; 1) Prefer staged <rt_dir>Lib\\os.py",
+            "    lea rsi, [pyfasm_rt_dir_w]",
+            "    lea rdi, [rbp - 2080]",
+            "    xor ecx, ecx",
+            ".wh_rt_c:",
+            "    cmp ecx, 900",
+            "    jge .wh_try_dll",
+            "    mov ax, word [rsi + rcx*2]",
+            "    test ax, ax",
+            "    jz .wh_rt_os",
+            "    mov word [rdi + rcx*2], ax",
+            "    inc ecx",
+            "    jmp .wh_rt_c",
+            ".wh_rt_os:",
+            "    test ecx, ecx",
+            "    jz .wh_try_dll",
+            "    mov r14d, ecx",
+            f"    lea r12, [{lib_os_w}]",
+            "    xor edx, edx",
+            ".wh_rt_cat:",
+            "    mov ax, word [r12 + rdx*2]",
+            "    mov word [rdi + rcx*2], ax",
+            "    inc ecx",
+            "    inc edx",
+            "    test ax, ax",
+            "    jnz .wh_rt_cat",
+            "    lea rcx, [rbp - 2080]",
+            "    call qword [GetFileAttributesW]",
+            "    cmp eax, -1",
+            "    je .wh_try_dll",
+            "    lea rsi, [pyfasm_rt_dir_w]",
+            "    lea rdi, [pyfasm_pyhome_w]",
+            "    xor ecx, ecx",
+            ".wh_rt_sv:",
+            "    cmp ecx, r14d",
+            "    jge .wh_strip_st",
+            "    mov ax, word [rsi + rcx*2]",
+            "    mov word [rdi + rcx*2], ax",
+            "    inc ecx",
+            "    jmp .wh_rt_sv",
+            ".wh_strip_st:",
+            "    mov word [rdi + rcx*2], 0",
+            ".wh_strip_lp:",
+            "    cmp ecx, 3",
+            "    jle .wh_call_set",
+            "    mov ax, word [rdi + rcx*2 - 2]",
+            "    cmp ax, 0x005C",
+            "    je .wh_strip_dec",
+            "    cmp ax, 0x002F",
+            "    jne .wh_call_set",
+            ".wh_strip_dec:",
+            "    dec ecx",
+            "    mov word [rdi + rcx*2], 0",
+            "    jmp .wh_strip_lp",
+            ".wh_call_set:",
+            "    lea rcx, [pyfasm_pyhome_w]",
+            "    call qword [pyapi_opt_Py_SetPythonHome]",
+            "    jmp .w_home_done",
+            ".wh_try_dll:",
+            "    ; 2) Probe directory of actually loaded python3X.dll",
+            "    mov rcx, qword [pyfasm_python_hmodule]",
+            "    lea rdx, [pyfasm_pyhome_w]",
+            "    mov r8d, 900",
+            "    call qword [GetModuleFileNameW]",
+            "    test eax, eax",
+            "    jz .wh_try_base",
+            "    cmp eax, 900",
+            "    jae .wh_try_base",
+            "    lea rdi, [pyfasm_pyhome_w]",
+            "    mov ecx, eax",
+            ".wh_dl_sl:",
+            "    dec ecx",
+            "    js .wh_try_base",
+            "    mov ax, word [rdi + rcx*2]",
+            "    cmp ax, 0x005C",
+            "    je .wh_dl_found",
+            "    cmp ax, 0x002F",
+            "    je .wh_dl_found",
+            "    jmp .wh_dl_sl",
+            ".wh_dl_found:",
+            "    inc ecx",
+            "    mov r14d, ecx",
+            "    lea rdi, [rbp - 2080]",
+            "    lea rsi, [pyfasm_pyhome_w]",
+            "    xor edx, edx",
+            ".wh_dl_cp:",
+            "    cmp edx, ecx",
+            "    jge .wh_dl_os",
+            "    mov ax, word [rsi + rdx*2]",
+            "    mov word [rdi + rdx*2], ax",
+            "    inc edx",
+            "    jmp .wh_dl_cp",
+            ".wh_dl_os:",
+            f"    lea r12, [{lib_os_w}]",
+            "    xor edx, edx",
+            ".wh_dl_cat:",
+            "    mov ax, word [r12 + rdx*2]",
+            "    mov word [rdi + rcx*2], ax",
+            "    inc ecx",
+            "    inc edx",
+            "    test ax, ax",
+            "    jnz .wh_dl_cat",
+            "    lea rcx, [rbp - 2080]",
+            "    call qword [GetFileAttributesW]",
+            "    cmp eax, -1",
+            "    je .wh_try_base",
+            "    lea rdi, [pyfasm_pyhome_w]",
+            "    mov ecx, r14d",
+            "    jmp .wh_strip_st",
+            ".wh_try_base:",
+            "    ; 3) Fallback to compile-time host base prefix if valid",
+            f"    lea rcx, [{pybase_os_w}]",
+            "    call qword [GetFileAttributesW]",
+            "    cmp eax, -1",
+            "    je .w_home_done",
+            f"    lea rcx, [{pybase_w}]",
+            "    call qword [pyapi_opt_Py_SetPythonHome]",
+            ".w_home_done:",
+        ]
+
     def _emit_posix_pythonhome_setup(
         self,
         py_lib: Path,
@@ -7286,6 +7455,7 @@ class FasmgPythonBackend:
             py_home_path = py_lib.parent
         py_home_str = str(py_home_path).replace("\\", "/")
         env_pyhome_c = self._cstr("PYTHONHOME")
+        env_utf8_c = self._cstr("PYTHONUTF8")
         os_rel_c = self._cstr(f"lib/{ver_tag}/os.py")
         py_home_c = self._cstr(py_home_str)
         py_home_os_c = self._cstr(f"{py_home_str.rstrip('/')}/lib/{ver_tag}/os.py")
@@ -7355,6 +7525,20 @@ class FasmgPythonBackend:
             "    xor edx, edx",
             f"    call qword [{setenv_slot}]",
             ".pxh_done:",
+            "    mov rax, qword [pyapi_opt_Py_UTF8Mode]",
+            "    test rax, rax",
+            "    jz .pxh_after_utf8",
+            f"    lea rdi, [{env_utf8_c}]",
+            f"    call qword [{getenv_slot}]",
+            "    test rax, rax",
+            "    jz .pxh_after_utf8",
+            "    cmp byte [rax], 0x31",
+            "    jne .pxh_after_utf8",
+            "    cmp byte [rax + 1], 0",
+            "    jne .pxh_after_utf8",
+            "    mov rax, qword [pyapi_opt_Py_UTF8Mode]",
+            "    mov dword [rax], 1",
+            ".pxh_after_utf8:",
         ]
 
     def generate_elf64_exe(
