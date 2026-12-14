@@ -157,7 +157,7 @@ pyfasm64 compile fast_math.py --profile pure-fasmg --target linux -o fast_math.e
 
 ## Тестирование и границы поддержки ОС
 
-* **Верификация на Windows x64:** **`1020 passed, 5 skipped`** (`uv run pytest`: 1 macOS-тест на Windows + 4 теста локальных отсутствующих демо-файлов), включая дифференциальный корпус, SEH `.pdata`/`.xdata`, кэш шардов, 50k тест памяти, 8-поточную нагрузку и встроенный аудит `pyfasm verify`.
+* **Верификация на Windows x64:** **`1021 passed, 5 skipped`** (`uv run pytest`: 1 macOS-тест на Windows + 4 теста локальных отсутствующих демо-файлов), включая дифференциальный корпус, SEH `.pdata`/`.xdata`, кэш шардов, 50k тест памяти, 8-поточную нагрузку и встроенный аудит `pyfasm verify`.
 * **Linux, Intel macOS и Apple Silicon:** генерация форматов (`ELF64 x64/ARM64`, `Mach-O64`, 16 КБ `macos-arm64` с SHA-256 `LC_CODE_SIGNATURE`, `macos-universal`, `.app`, `DWARF-4`) и живой запуск в CI (`ubuntu-latest`: `Python 3.12`, `No-GIL 3.13t`, `PyPy 3.10`; `macos-15-intel`: `fasmg.darwin` + `Python 3.12`; `macos-15` Apple Silicon: `Python 3.12`, `No-GIL 3.13t`, `.app`, `codesign --verify --strict`) подтверждены в [`.github/workflows/ci-cross-os.yml`](https://github.com/eminsk/pyfasm/blob/main/.github/workflows/ci-cross-os.yml). Оставшиеся границы (физический Linux ARM64 runner, notarization macOS, Universal FAT на двух срезах) описаны в [Матрице совместимости](https://github.com/eminsk/pyfasm/blob/main/docs/COMPATIBILITY_MATRIX.md).
 
 ---
