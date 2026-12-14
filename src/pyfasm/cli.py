@@ -495,6 +495,7 @@ def main() -> int:
 
         if args.output:
             out_asm = Path(args.output).resolve()
+            out_asm.parent.mkdir(parents=True, exist_ok=True)
             with open(out_asm, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(asm_code)
             print(f"[PyFASM] Assembly written to: {out_asm}")

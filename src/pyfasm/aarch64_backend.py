@@ -1235,7 +1235,6 @@ class AArch64Backend:
 
         if isinstance(inst, ir.ConstNone):
             self._load_pyapi_addr(0, "_Py_NoneStruct")
-            asm.ldr(0, 0, 0)
             asm.bl("_pyfasm_xincref")
             self._assign_pyobj(inst.dst, 0)
             return
@@ -1349,7 +1348,6 @@ class AArch64Backend:
                     asm.str(1, _FP, self._fetch_scratch_off + 8)
                     if op_sym == "PyNumber_Power":
                         self._load_pyapi_addr(2, "_Py_NoneStruct")
-                        asm.ldr(2, 2, 0)
                     self._call_pyapi(op_sym)
                     asm.str(0, _FP, self._fetch_scratch_off + 16)
                     asm.ldr(0, _FP, self._fetch_scratch_off)
@@ -1465,10 +1463,15 @@ class AArch64Backend:
             return
 
         if isinstance(inst, ir.ImportModule):
+            if not inst.from_list and inst.level == 0:
+                asm.adrp_add(0, asm.cstr(inst.module_name))
+                self._call_pyapi("PyImport_ImportModule")
+                asm.cbz(0, err_target)
+                self._assign_pyobj(inst.dst, 0)
+                return
             name_c = asm.cstr(inst.module_name)
             self._emit_load_cstr_pystr(0, name_c, err_target)
             # fromlist=Py_None or tuple; level=inst.level
-            fromlist_lbl = None
             if inst.from_list:
                 # Build tuple of strings
                 asm.str(0, _FP, self._fetch_scratch_off)
@@ -1486,8 +1489,14 @@ class AArch64Backend:
             else:
                 asm.str(0, _FP, self._fetch_scratch_off)
                 self._load_pyapi_addr(2, "_Py_NoneStruct")
-                asm.ldr(2, 2, 0)
-            asm.adrp_ldr(1, mod_slot)  # globals=mod_dict (or NULL fallback for level=0)
+            asm.str(2, _FP, self._fetch_scratch_off + 16)
+            asm.adrp_ldr(0, mod_slot)
+            ok_gd = f".imp_gd_{asm.next_uid()}"
+            asm.cbz(0, ok_gd)
+            self._call_pyapi("PyModule_GetDict")
+            asm.label(ok_gd)
+            asm.mov(1, 0)  # globals=mod_dict (or NULL fallback)
+            asm.ldr(2, _FP, self._fetch_scratch_off + 16)
             asm.ldr(0, _FP, self._fetch_scratch_off)
             # Reuse _pyfasm_compat_import_level(name, globals, fromlist, level)
             asm.mov_imm64(3, int(inst.level))
@@ -1502,11 +1511,15 @@ class AArch64Backend:
             return
 
         if isinstance(inst, ir.ImportStar):
-            self._load_val_gpr(0, inst.mod_obj)
             if inst.target_ns is not None:
+                self._load_val_gpr(0, inst.mod_obj)
                 self._load_val_gpr(1, inst.target_ns)
             else:
-                asm.adrp_ldr(1, mod_slot)
+                asm.adrp_ldr(0, mod_slot)
+                self._call_pyapi("PyModule_GetDict")
+                asm.cbz(0, err_target)
+                asm.mov(1, 0)
+                self._load_val_gpr(0, inst.mod_obj)
             asm.bl("_pyfasm_import_star")
             asm.cbnz(0, err_target)
             return
@@ -1516,8 +1529,8 @@ class AArch64Backend:
             asm.adrp_ldr(0, mod_slot)
             asm.cbnz(0, ok_gmo)
             self._load_pyapi_addr(0, "_Py_NoneStruct")
-            asm.ldr(0, 0, 0)
             asm.label(ok_gmo)
+            asm.bl("_pyfasm_xincref")
             self._assign_pyobj(inst.dst, 0)
             return
 
@@ -1547,7 +1560,7 @@ class AArch64Backend:
             asm.adrp_add(1, asm.cstr(inst.attr))
             self._load_val_gpr(2, inst.value)
             self._call_pyapi("PyObject_SetAttrString")
-            asm.cmp_imm(0, 0)
+            asm.cmp32_imm(0, 0)
             ok = f".sa_ok_{asm.next_uid()}"
             asm.b_cond("ge", ok)
             asm.b(err_target)
@@ -1559,7 +1572,7 @@ class AArch64Backend:
             asm.adrp_add(1, asm.cstr(inst.attr))
             asm.movz(2, 0)
             self._call_pyapi("PyObject_SetAttrString")
-            asm.cmp_imm(0, 0)
+            asm.cmp32_imm(0, 0)
             ok = f".da_ok_{asm.next_uid()}"
             asm.b_cond("ge", ok)
             asm.b(err_target)
@@ -1579,7 +1592,7 @@ class AArch64Backend:
             self._load_val_gpr(1, inst.key)
             self._load_val_gpr(2, inst.value)
             self._call_pyapi("PyObject_SetItem")
-            asm.cmp_imm(0, 0)
+            asm.cmp32_imm(0, 0)
             ok = f".si_ok_{asm.next_uid()}"
             asm.b_cond("ge", ok)
             asm.b(err_target)
@@ -1590,7 +1603,7 @@ class AArch64Backend:
             self._load_val_gpr(0, inst.obj)
             self._load_val_gpr(1, inst.key)
             self._call_pyapi("PyObject_DelItem")
-            asm.cmp_imm(0, 0)
+            asm.cmp32_imm(0, 0)
             ok = f".di_ok_{asm.next_uid()}"
             asm.b_cond("ge", ok)
             asm.b(err_target)
@@ -1639,7 +1652,7 @@ class AArch64Backend:
                 asm.ldr(0, _FP, self._fetch_scratch_off)
                 self._load_val_gpr(1, it)
                 self._call_pyapi("PySet_Add")
-                asm.cmp_imm(0, 0)
+                asm.cmp32_imm(0, 0)
                 ok = f".sa_ok_{asm.next_uid()}"
                 asm.b_cond("ge", ok)
                 asm.b(err_target)
@@ -1663,7 +1676,7 @@ class AArch64Backend:
                     self._load_val_gpr(1, k)
                     self._load_val_gpr(2, v)
                     self._call_pyapi("PyDict_SetItem")
-                asm.cmp_imm(0, 0)
+                asm.cmp32_imm(0, 0)
                 ok = f".dk_ok_{asm.next_uid()}"
                 asm.b_cond("ge", ok)
                 asm.b(err_target)
@@ -1797,7 +1810,7 @@ class AArch64Backend:
                     asm.cbnz(0, err_target)
                 else:
                     self._call_pyapi("PyList_Append")
-                    asm.cmp_imm(0, 0)
+                    asm.cmp32_imm(0, 0)
                     ok = f".pla_{asm.next_uid()}"
                     asm.b_cond("ge", ok)
                     asm.b(err_target)
@@ -1825,7 +1838,7 @@ class AArch64Backend:
                         asm.adrp_add(1, asm.cstr(kname))
                         asm.ldr(0, _FP, self._fetch_scratch_off + 16)
                         self._call_pyapi("PyDict_SetItemString")
-                    asm.cmp_imm(0, 0)
+                    asm.cmp32_imm(0, 0)
                     ok = f".kwm_{asm.next_uid()}"
                     asm.b_cond("ge", ok)
                     asm.b(err_target)
@@ -1867,7 +1880,6 @@ class AArch64Backend:
             self._load_val_gpr(1, inst.rhs)
             if inst.op == "**":
                 self._load_pyapi_addr(2, "_Py_NoneStruct")
-                asm.ldr(2, 2, 0)
             self._call_pyapi(sym_map[inst.op])
             asm.cbz(0, err_target)
             self._assign_pyobj(inst.dst, 0)
@@ -1878,11 +1890,11 @@ class AArch64Backend:
                 self._load_val_gpr(0, inst.operand)
                 self._call_pyapi("PyObject_IsTrue")
                 ok = f".pun_{asm.next_uid()}"
-                asm.cmp_imm(0, 0)
+                asm.cmp32_imm(0, 0)
                 asm.b_cond("ge", ok)
                 asm.b(err_target)
                 asm.label(ok)
-                asm.cmp_imm(0, 0)
+                asm.cmp32_imm(0, 0)
                 asm.cset(0, "eq")
                 self._call_pyapi("PyBool_FromLong")
             else:
@@ -1923,11 +1935,11 @@ class AArch64Backend:
             self._load_val_gpr(1, inst.item)
             self._call_pyapi("PySequence_Contains")
             ok = f".pcon_{asm.next_uid()}"
-            asm.cmp_imm(0, 0)
+            asm.cmp32_imm(0, 0)
             asm.b_cond("ge", ok)
             asm.b(err_target)
             asm.label(ok)
-            asm.cmp_imm(0, 0)
+            asm.cmp32_imm(0, 0)
             asm.cset(_SCR0, "ne")
             if getattr(inst, "negate", False):
                 asm.eor_imm1(_SCR0, _SCR0)
@@ -2055,7 +2067,6 @@ class AArch64Backend:
                 asm.ldr(0, _FP, s + idx * 8)
                 asm.cbnz(0, nonnull)
                 self._load_pyapi_addr(0, "_Py_NoneStruct")
-                asm.ldr(0, 0, 0)
                 asm.bl("_pyfasm_xincref")
                 asm.label(nonnull)
                 self._assign_pyobj(dslot, 0)
@@ -2071,7 +2082,6 @@ class AArch64Backend:
             tb_ok = f".re_tbok_{asm.next_uid()}"
             asm.cbz(_SCR0, tb_null)
             self._load_pyapi_addr(_SCR1, "_Py_NoneStruct")
-            asm.ldr(_SCR1, _SCR1, 0)
             asm.cmp_reg(_SCR0, _SCR1)
             asm.b_cond("eq", tb_null)
             asm.mov(0, _SCR0)
@@ -2090,7 +2100,7 @@ class AArch64Backend:
             self._load_val_gpr(0, inst.exc_type)
             self._load_val_gpr(1, inst.handler_type)
             self._call_pyapi("PyErr_GivenExceptionMatches")
-            asm.cmp_imm(0, 0)
+            asm.cmp32_imm(0, 0)
             asm.cset(_SCR0, "ne")
             self._store_val_gpr(inst.dst, _SCR0)
             return
@@ -2251,7 +2261,7 @@ class AArch64Backend:
         asm.ldp_post(_FP, _LR, _SP, 16)
         asm.ret()
 
-        # _pyfasm_get_global_in(x0=mod_dict, x1=name_cstr)
+        # _pyfasm_get_global_in(x0=mod_obj, x1=name_cstr)
         asm.label("_pyfasm_get_global_in")
         asm.stp_pre(_FP, _LR, _SP, -16)
         asm.stp_pre(19, 20, _SP, -16)
@@ -2259,6 +2269,8 @@ class AArch64Backend:
         asm.mov(20, 1)
         asm.cbz(19, ".ggi_bi")
         asm.mov(0, 19)
+        self._call_pyapi("PyModule_GetDict")
+        asm.cbz(0, ".ggi_bi")
         asm.mov(1, 20)
         self._call_pyapi("PyDict_GetItemString")
         asm.cbnz(0, ".ggi_inc")
@@ -2563,8 +2575,8 @@ class AArch64Backend:
         asm.stp_pre(19, 20, _SP, -16)
         asm.stp_pre(21, 22, _SP, -16)
         asm.stp_pre(23, 24, _SP, -16)
-        # Allocate 64B GPR arg buf [sp+0..64], 64B FPR arg buf [sp+64..128], 16B counters [sp+128..144]
-        asm.sub_imm(_SP, _SP, 144)
+        # Allocate 64B GPR arg buf [sp+0..64], 64B FPR arg buf [sp+64..128], 16B counters [sp+128..144], 16B scratch [sp+144..160]
+        asm.sub_imm(_SP, _SP, 160)
         asm.mov(19, 1)   # args tuple
         asm.mov(20, 3)   # fdesc
         asm.ldr(21, 20, 32)  # native_fn_ptr
@@ -2594,17 +2606,17 @@ class AArch64Backend:
 
         asm.label(".bc_is_i64")
         self._call_pyapi("PyLong_AsLongLong")
-        asm.str(0, _SP, 112)
+        asm.str(0, _SP, 144)
         self._call_pyapi("PyErr_Occurred")
         asm.cbnz(0, ".bc_err")
-        asm.ldr(0, _SP, 112)
+        asm.ldr(0, _SP, 144)
         asm.b(".bc_store_gpr")
 
         asm.label(".bc_is_bool")
         self._call_pyapi("PyObject_IsTrue")
-        asm.cmp_imm(0, 0)
+        asm.cmp32_imm(0, 0)
         asm.b_cond("lt", ".bc_err")
-        asm.cmp_imm(0, 0)
+        asm.cmp32_imm(0, 0)
         asm.cset(0, "ne")
 
         asm.label(".bc_store_gpr")
@@ -2622,7 +2634,7 @@ class AArch64Backend:
 
         asm.label(".bc_is_f64")
         self._call_pyapi("PyFloat_AsDouble")
-        asm.fstr(0, _SP, 120)
+        asm.fstr(0, _SP, 144)
         self._call_pyapi("PyErr_Occurred")
         asm.cbnz(0, ".bc_err")
         asm.ldr(_SCR2, _SP, 136)
@@ -2632,7 +2644,7 @@ class AArch64Backend:
         asm.lslv(_SCR3, _SCR2, _SCR4)
         asm.add_imm(_SCR4, _SP, 64)
         asm.add_reg(_SCR4, _SCR4, _SCR3)
-        asm.fldr(0, _SP, 120)
+        asm.fldr(0, _SP, 144)
         asm.fstr(0, _SCR4, 0)
         asm.add_imm(_SCR2, _SCR2, 1)
         asm.str(_SCR2, _SP, 136)
@@ -2661,7 +2673,6 @@ class AArch64Backend:
 
         asm.label(".bc_ret_none")
         self._load_pyapi_addr(0, "_Py_NoneStruct")
-        asm.ldr(0, 0, 0)
         asm.bl("_pyfasm_xincref")
         asm.b(".bc_ret")
 
@@ -2680,7 +2691,7 @@ class AArch64Backend:
         asm.label(".bc_err")
         asm.movz(0, 0)
         asm.label(".bc_ret")
-        asm.add_imm(_SP, _SP, 144)
+        asm.add_imm(_SP, _SP, 160)
         asm.ldp_post(23, 24, _SP, 16)
         asm.ldp_post(21, 22, _SP, 16)
         asm.ldp_post(19, 20, _SP, 16)
@@ -2816,7 +2827,6 @@ class AArch64Backend:
         asm.b(".mpf_ret")
         asm.label(".mpf_none")
         self._load_pyapi_addr(0, "_Py_NoneStruct")
-        asm.ldr(0, 0, 0)
         asm.bl("_pyfasm_xincref")
         asm.label(".mpf_ret")
         asm.add_imm(_SP, _SP, 16)
@@ -2830,7 +2840,6 @@ class AArch64Backend:
         asm.label("_pyfasm_mp_create_module")
         asm.stp_pre(_FP, _LR, _SP, -16)
         self._load_pyapi_addr(0, "_Py_NoneStruct")
-        asm.ldr(0, 0, 0)
         asm.bl("_pyfasm_xincref")
         asm.ldp_post(_FP, _LR, _SP, 16)
         asm.ret()
@@ -2850,12 +2859,17 @@ class AArch64Backend:
         asm.bl("_pyfasm_lookup_mod_entry")
         asm.cbz(0, ".mpe_ok")
         asm.mov(20, 0)  # entry
+        asm.ldr(_SCR0, 20, 16)  # slot ptr
+        asm.ldr(0, _SCR0, 0)
+        asm.bl("_pyfasm_xdecref")
+        asm.mov(0, 19)
+        asm.bl("_pyfasm_xincref")
+        asm.ldr(_SCR0, 20, 16)
+        asm.str(19, _SCR0, 0)
         asm.mov(0, 19)
         self._call_pyapi("PyModule_GetDict")
         asm.cbz(0, ".mpe_err")
         asm.mov(21, 0)  # mod.__dict__
-        asm.ldr(_SCR0, 20, 16)  # slot ptr
-        asm.str(21, _SCR0, 0)
         self._call_pyapi("PyEval_GetBuiltins")
         asm.cbz(0, ".mpe_run")
         asm.mov(2, 0)
@@ -2883,7 +2897,6 @@ class AArch64Backend:
         asm.cbnz(1, ".mpe_err")
         asm.label(".mpe_ok")
         self._load_pyapi_addr(0, "_Py_NoneStruct")
-        asm.ldr(0, 0, 0)
         asm.bl("_pyfasm_xincref")
         asm.ldp_post(21, _XZR, _SP, 16)
         asm.ldp_post(19, 20, _SP, 16)
@@ -3381,14 +3394,18 @@ class AArch64Backend:
         asm.bl("_pyfasm_install_metapath")
         asm.cbnz(0, ".boot_fatal")
 
-        # Initialize __main__ dict slot + inject __builtins__, then run compiled entry module
+        # Initialize __main__ module slot + inject __builtins__, then run compiled entry module
         asm.adrp_add(0, asm.cstr("__main__"))
         self._call_pyapi("PyImport_AddModule")
         asm.cbz(0, ".boot_fatal")
-        self._call_pyapi("PyModule_GetDict")
         asm.mov(22, 0)
+        asm.bl("_pyfasm_xincref")
         asm.adrp_add(_IP0, _mod_slot_label(prog.entry_module))
         asm.str(22, _IP0, 0)
+        asm.mov(0, 22)
+        self._call_pyapi("PyModule_GetDict")
+        asm.cbz(0, ".boot_run_entry")
+        asm.mov(22, 0)
         self._call_pyapi("PyEval_GetBuiltins")
         asm.cbz(0, ".boot_run_entry")
         asm.mov(2, 0)
