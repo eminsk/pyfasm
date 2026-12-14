@@ -12,6 +12,7 @@ This matrix documents the exact execution semantics, target binaries, runtime AB
 
 | Command / Option | `--profile compiled-python` | `--profile pure-fasmg` | `--profile pure` *(legacy)* |
 | :--- | :--- | :--- | :--- |
+| `pyfasm verify <src \| --package>` | Checks syntax/IR (`E1xxx–E3xxx`), dependency closure, x64/ARM64 ABI scratch invariants, optimizer equivalence, and runs isolated differential execution. | Audits generated assembly & binary W^X headers and checks scalar differential parity. | Audits syntax/codegen and binary headers cleanly. |
 | `pyfasm check <src>` | Validates directory/entry resolution, Python syntax (`E1001`), target validity (`E1003`), and full IR lowering (`E2001`). | Validates entry file/dir, syntax (`E1001`), target (`E1003`), and strict `PureFasmgBackend` semantic checks (`E2001`). | Full `AstAnalyzer` + `X64CodeGen` frontend/diagnostic check (`E1xxx`–`E3xxx`). |
 | `pyfasm emit-asm <src>` | Emits complete `fasmg` assembly (x64 targets) or readable `.s` instruction listing (`linux-arm64` / `macos-arm64`). | Emits standalone zero-runtime `fasmg` PE64 / ELF64 / Mach-O64 assembly. | Emits complete FASM 1.73 assembly (`X64CodeGen.generate()`). |
 | `pyfasm compile <src>` | Compiles entry + discovered stdlib/third-party packages + `.pyd`/`.so` + assets (plus `--onefile`, `--app-bundle`, sharded COFF64 `.obj` cache + Win64 `.pdata`/`.xdata`). | Assembles standalone zero-runtime executable via `fasmg`. | Assembles modular FASM 1.73 executable/DLL. |
@@ -31,7 +32,7 @@ This matrix documents the exact execution semantics, target binaries, runtime AB
 | `win64` *(default)* | PE64 (`IMAGE_FILE_MACHINE_AMD64`) | x86-64 / Win64 MS ABI | Supported (Direct PE64 & Sharded COFF64 linker with `.pdata`/`.xdata` unwind + incremental `.obj` cache) | Supported | Supported (+ `dll` target) | **Host Executed** + Windows CI |
 | `linux` | ELF64 (`EM_X86_64`) | x86-64 / System V ABI | Supported (`dlopen`/`dlsym`, `sys.meta_path` loader) | Supported | Supported (`fasm.x64`) | **Structural Verified** + Linux CI |
 | `linux-arm64` | ELF64 (`EM_AARCH64`) | AArch64 / AAPCS64 | Supported (Pure-Python `AArch64Backend`, `sys.meta_path`, dynamic ELF) | Not supported (`compiled-python` only) | Not supported | **Structural Verified** |
-| `macos` / `apple` | Mach-O64 (`CPU_TYPE_X86_64`) | x86-64 / System V ABI | Supported (`fasmg` Mach-O64) | Supported | Supported (`fasm.darwin` + `codesign`) | **Structural Verified** + macOS Intel CI |
+| `macos` / `apple` | Mach-O64 (`CPU_TYPE_X86_64`) | x86-64 / System V ABI | Supported (`fasmg.darwin` Mach-O64) | Supported (`fasmg.darwin` + `LC_BUILD_VERSION`) | Supported (`fasm.darwin` + `codesign`) | **Executed on Intel macOS CI** + Structural Verified |
 | `macos-arm64` | Mach-O (`CPU_TYPE_ARM64`, 16KB aligned) | ARM64 / Apple AAPCS64 | Supported (Pure-Python `AArch64Backend` + SHA-256 `LC_CODE_SIGNATURE` + `--app-bundle`) | Not supported (`compiled-python` only) | Not supported | **Structural Verified** + Apple Silicon CI (`codesign --verify --strict`) |
 | `macos-universal` | Mach-O Fat (`FAT_MAGIC`) | Dual `x86_64` + `arm64` | Supported (combines `fasmg` x64 + `AArch64Backend` arm64 + `--app-bundle`) | Not supported | Not supported | **Structural Verified** |
 

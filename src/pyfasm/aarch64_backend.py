@@ -829,6 +829,10 @@ class AArch64Backend:
         self._pyopt_slot_index: Dict[str, int] = {sym: i for i, sym in enumerate(_PYAPI_OPT_SYMBOLS)}
         self._pystr_objs: Dict[str, str] = {}
         self._pybytes_objs: Dict[str, Tuple[int, str]] = {}
+        self._pyint_objs: Dict[int, str] = {}
+        self._pyfloat_objs: Dict[int, str] = {}
+        self._pybool_objs: Dict[bool, str] = {}
+        self._use_const_obj_cache: bool = True
         self._func_debug_records: List[Dict[str, Any]] = []
         self._last_source_map: Dict[str, Any] = {"target": self.target, "functions": []}
 
@@ -836,6 +840,7 @@ class AArch64Backend:
         self._cur_gpr: Dict[int, int] = {}
         self._cur_fpr: Dict[int, int] = {}
         self._cur_slot_off: Dict[int, int] = {}
+        self._cur_const_scalars: Dict[int, Tuple[str, Any]] = {}
         self._cur_tb_off: int = 0
         self._cur_vec_base: int = 0
         self._cur_fn_cstr: str = ""
@@ -876,6 +881,29 @@ class AArch64Backend:
             self._asm.bss_alloc(lbl, 8, 8)
             self._pybytes_objs[blob_lbl] = (length, lbl)
         return self._pybytes_objs[blob_lbl][1]
+
+    def _pyint_slot(self, value: int) -> str:
+        if value not in self._pyint_objs:
+            lbl = f"_pyco_i_{len(self._pyint_objs)}"
+            self._asm.bss_alloc(lbl, 8, 8)
+            self._pyint_objs[value] = lbl
+        return self._pyint_objs[value]
+
+    def _pyfloat_slot(self, value: float) -> str:
+        bits = struct.unpack("<Q", struct.pack("<d", value))[0]
+        if bits not in self._pyfloat_objs:
+            lbl = f"_pyco_f_{len(self._pyfloat_objs)}"
+            self._asm.bss_alloc(lbl, 8, 8)
+            self._pyfloat_objs[bits] = lbl
+        return self._pyfloat_objs[bits]
+
+    def _pybool_slot(self, value: bool) -> str:
+        bval = bool(value)
+        if bval not in self._pybool_objs:
+            lbl = f"_pyco_tf_{1 if bval else 0}"
+            self._asm.bss_alloc(lbl, 8, 8)
+            self._pybool_objs[bval] = lbl
+        return self._pybool_objs[bval]
 
     def _load_pyapi_addr(self, dst_reg: int, sym: str, is_opt: bool = False) -> None:
         base_lbl = "_pyapi_opt_table" if is_opt else "_pyapi_table"
@@ -1026,11 +1054,41 @@ class AArch64Backend:
         ret_save_off = cursor
         cursor += 8
 
+        from pyfasm import ir_opt as _ir_opt
+
+        def_counts: Dict[int, int] = {}
+        for p in _abi_params(fn):
+            def_counts[p.slot_id] = def_counts.get(p.slot_id, 0) + 1
+        for blk in fn.blocks.values():
+            for inst in blk.instructions:
+                for d in _ir_opt._inst_extra_defs(inst):
+                    def_counts[d.slot_id] = def_counts.get(d.slot_id, 0) + 1
+
+        const_scalars: Dict[int, Tuple[str, Any]] = {}
+        for blk in fn.blocks.values():
+            for inst in blk.instructions:
+                dst = _ir_opt._inst_dst(inst)
+                if dst is not None and def_counts.get(dst.slot_id, 0) == 1:
+                    if isinstance(inst, ir.ConstInt):
+                        const_scalars[dst.slot_id] = ("int", int(inst.value))
+                    elif isinstance(inst, ir.ConstFloat):
+                        const_scalars[dst.slot_id] = ("float", float(inst.value))
+                    elif isinstance(inst, ir.ConstBool):
+                        const_scalars[dst.slot_id] = ("bool", bool(inst.value))
+        self._cur_const_scalars = const_scalars
+
+        scalar_rep = _ir_opt.compute_scalar_stack_groups(fn, set(self._cur_gpr) | set(self._cur_fpr))
+        group_offs: Dict[int, int] = {}
         self._cur_slot_off = {}
         for vid in all_ids:
             if vid not in self._cur_gpr and vid not in self._cur_fpr:
-                self._cur_slot_off[vid] = cursor
-                cursor += 8
+                rep = scalar_rep.get(vid, vid)
+                if rep in group_offs:
+                    self._cur_slot_off[vid] = group_offs[rep]
+                else:
+                    self._cur_slot_off[vid] = cursor
+                    group_offs[rep] = cursor
+                    cursor += 8
 
         self._cur_vec_base = cursor
         cursor += max_vec_len * 8
@@ -1266,6 +1324,18 @@ class AArch64Backend:
             return
 
         if isinstance(inst, ir.Box):
+            if self._use_const_obj_cache and inst.src.slot_id in self._cur_const_scalars:
+                ckind, cval = self._cur_const_scalars[inst.src.slot_id]
+                if ckind == "int":
+                    c_slot = self._pyint_slot(cval)
+                elif ckind == "bool":
+                    c_slot = self._pybool_slot(cval)
+                else:
+                    c_slot = self._pyfloat_slot(cval)
+                asm.adrp_ldr(0, c_slot)
+                asm.bl("_pyfasm_xincref")
+                self._assign_pyobj(inst.dst, 0)
+                return
             if inst.src.ir_type == ir.IRType.INT64:
                 self._load_val_gpr(0, inst.src)
                 self._call_pyapi("PyLong_FromLongLong")
@@ -1549,9 +1619,17 @@ class AArch64Backend:
             return
 
         if isinstance(inst, ir.GetGlobal):
-            asm.adrp_ldr(0, mod_slot)
-            asm.adrp_add(1, asm.cstr(inst.name))
-            asm.bl("_pyfasm_get_global_in")
+            if self._use_const_obj_cache:
+                key_c = asm.cstr(inst.name)
+                key_slot = self._pystr_slot(key_c)
+                asm.adrp_ldr(0, mod_slot)
+                asm.adrp_ldr(1, key_slot)
+                asm.adrp_add(2, key_c)
+                asm.bl("_pyfasm_get_global_cached")
+            else:
+                asm.adrp_ldr(0, mod_slot)
+                asm.adrp_add(1, asm.cstr(inst.name))
+                asm.bl("_pyfasm_get_global_in")
             asm.cbz(0, err_target)
             self._assign_pyobj(inst.dst, 0)
             return
@@ -2169,10 +2247,11 @@ class AArch64Backend:
             for off in (0, 8, 16):
                 asm.ldr(0, _FP, s + off)
                 asm.bl("_pyfasm_xincref")
+            self._load_pyapi_addr(_IP0, "PyErr_SetExcInfo")
             asm.ldr(0, _FP, s)
             asm.ldr(1, _FP, s + 8)
             asm.ldr(2, _FP, s + 16)
-            asm.blr(_SCR0)
+            asm.blr(_IP0)
             asm.label(skip_ei)
             for idx, dslot in enumerate((inst.exc_type, inst.exc_val, inst.exc_tb)):
                 nonnull = f".fe_nn_{asm.next_uid()}"
@@ -2403,6 +2482,44 @@ class AArch64Backend:
         asm.mov(1, 20)
         self._call_pyapi("PyErr_SetString")
         asm.movz(0, 0)
+        asm.ldp_post(19, 20, _SP, 16)
+        asm.ldp_post(_FP, _LR, _SP, 16)
+        asm.ret()
+
+        # _pyfasm_get_global_cached(x0=mod_obj, x1=key_pyobj, x2=name_cstr)
+        asm.label("_pyfasm_get_global_cached")
+        asm.stp_pre(_FP, _LR, _SP, -16)
+        asm.stp_pre(19, 20, _SP, -16)
+        asm.stp_pre(21, _XZR, _SP, -16)
+        asm.mov(19, 0)
+        asm.mov(20, 1)
+        asm.mov(21, 2)
+        asm.cbz(19, ".ggc_bi")
+        asm.mov(0, 19)
+        self._call_pyapi("PyModule_GetDict")
+        asm.cbz(0, ".ggc_bi")
+        asm.mov(1, 20)
+        self._call_pyapi("PyDict_GetItem")
+        asm.cbnz(0, ".ggc_inc")
+        asm.label(".ggc_bi")
+        self._call_pyapi("PyEval_GetBuiltins")
+        asm.cbz(0, ".ggc_nf")
+        asm.mov(1, 20)
+        self._call_pyapi("PyDict_GetItem")
+        asm.cbz(0, ".ggc_nf")
+        asm.label(".ggc_inc")
+        asm.bl("_pyfasm_xincref")
+        asm.ldp_post(21, _XZR, _SP, 16)
+        asm.ldp_post(19, 20, _SP, 16)
+        asm.ldp_post(_FP, _LR, _SP, 16)
+        asm.ret()
+        asm.label(".ggc_nf")
+        self._load_pyapi_addr(0, "PyExc_NameError")
+        asm.ldr(0, 0, 0)
+        asm.mov(1, 21)
+        self._call_pyapi("PyErr_SetString")
+        asm.movz(0, 0)
+        asm.ldp_post(21, _XZR, _SP, 16)
         asm.ldp_post(19, 20, _SP, 16)
         asm.ldp_post(_FP, _LR, _SP, 16)
         asm.ret()
@@ -4270,6 +4387,33 @@ class AArch64Backend:
         asm.add_imm(19, 19, 24)
         asm.b(".bic_bytes_lp")
 
+        asm.label(".bic_scalars")
+        asm.adrp_add(19, "_pyfasm_scalar_const_table")
+        asm.label(".bic_sc_lp")
+        asm.ldr(20, 19, 16)
+        asm.cbz(20, ".bic_ok")
+        asm.ldr(_SCR0, 20, 0)
+        asm.cbnz(_SCR0, ".bic_sc_next")
+        asm.ldr(0, 19, 0)
+        asm.ldr(_SCR1, 19, 8)
+        asm.cbz(_SCR1, ".bic_sc_int")
+        asm.cmp_imm(_SCR1, 1)
+        asm.b_cond("eq", ".bic_sc_bool")
+        asm.fmov_d_x(0, 0)
+        self._call_pyapi("PyFloat_FromDouble")
+        asm.b(".bic_sc_store")
+        asm.label(".bic_sc_int")
+        self._call_pyapi("PyLong_FromLongLong")
+        asm.b(".bic_sc_store")
+        asm.label(".bic_sc_bool")
+        self._call_pyapi("PyBool_FromLong")
+        asm.label(".bic_sc_store")
+        asm.cbz(0, ".bic_err")
+        asm.str(0, 20, 0)
+        asm.label(".bic_sc_next")
+        asm.add_imm(19, 19, 24)
+        asm.b(".bic_sc_lp")
+
         asm.label(".bic_ok")
         asm.movz(0, 0)
         asm.b(".bic_ret")
@@ -4319,6 +4463,23 @@ class AArch64Backend:
             asm.data_ptr(blob_lbl)
             asm.data_u64(blen)
             asm.data_ptr(slot_lbl)
+        asm.data_u64(0)
+
+        asm.data_label("_pyfasm_scalar_const_table", 8)
+        for ival, slot_lbl in self._pyint_objs.items():
+            asm.data_u64(ival & 0xFFFFFFFFFFFFFFFF)
+            asm.data_u64(0)
+            asm.data_ptr(slot_lbl)
+        for bval, slot_lbl in self._pybool_objs.items():
+            asm.data_u64(1 if bval else 0)
+            asm.data_u64(1)
+            asm.data_ptr(slot_lbl)
+        for bits, slot_lbl in self._pyfloat_objs.items():
+            asm.data_u64(bits)
+            asm.data_u64(2)
+            asm.data_ptr(slot_lbl)
+        asm.data_u64(0)
+        asm.data_u64(0)
         asm.data_u64(0)
 
         # PyMethodDefs for meta_path Finder/Loader (32B each: ml_name, ml_meth, ml_flags=1, ml_doc=0)
@@ -4896,6 +5057,10 @@ class AArch64Backend:
         self._asm = ARM64Asm(obj_mode=False)
         self._pystr_objs.clear()
         self._pybytes_objs.clear()
+        self._pyint_objs.clear()
+        self._pyfloat_objs.clear()
+        self._pybool_objs.clear()
+        self._use_const_obj_cache = True
         self._func_debug_records.clear()
         self._emit_runtime_helpers()
         for fn in prog.all_functions.values():
@@ -5254,6 +5419,10 @@ class AArch64Backend:
         self._asm = ARM64Asm(obj_mode=True)
         self._pystr_objs.clear()
         self._pybytes_objs.clear()
+        self._pyint_objs.clear()
+        self._pyfloat_objs.clear()
+        self._pybool_objs.clear()
+        self._use_const_obj_cache = False
         self._func_debug_records.clear()
         for s in _PYAPI_SYMBOLS:
             self._asm.declare_extern(f"pyapi_{s}")

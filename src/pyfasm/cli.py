@@ -310,6 +310,27 @@ def main() -> int:
     p_docs.add_argument("--ru", "--russian", action="store_true", help="Display Russian documentation instead of English")
     p_docs.add_argument("--open", action="store_true", help="Open documentation file in default markdown viewer or editor")
 
+    # Subcommand: verify
+    p_verify = subparsers.add_parser(
+        "verify",
+        help="Verify compiler invariants or differential behavior of a project or installed library",
+    )
+    p_verify.add_argument("source", nargs="?", default=None, help="Path to Python script/project directory to verify")
+    p_verify.add_argument("-p", "--package", default=None, help="Installed library/package name to audit & compile-test")
+    p_verify.add_argument("--self-check", action="store_true", help="Run compiler self-check (ABI, optimizer equivalence, differential edges)")
+    p_verify.add_argument("--python", dest="python_executable", default=None, help="Target Python executable (CPython, PyPy, No-GIL, Conda)")
+    p_verify.add_argument("--target", default=None, help="Target platform (win64, linux, linux-arm64, macos, macos-arm64, macos-universal)")
+    p_verify.add_argument(
+        "--profile",
+        choices=["compiled-python", "pure-fasmg", "pure"],
+        default="compiled-python",
+        help="Compilation profile to verify (default: compiled-python)",
+    )
+    p_verify.add_argument("--no-run", action="store_true", help="Skip isolated differential binary execution")
+    p_verify.add_argument("--no-stdlib", action="store_true", help="Skip staging stdlib when verifying compiled-python target")
+    p_verify.add_argument("--expr", default=None, help="Optional Python expression evaluated on imported `mod` during --package probe")
+    p_verify.add_argument("--json", action="store_true", help="Print verification report as JSON")
+
     args = parser.parse_args()
 
     if args.command == "docs":
@@ -357,6 +378,40 @@ def main() -> int:
         formatted = format_markdown_for_terminal(content, is_tty=is_tty)
         print(formatted)
         return 0
+
+    if args.command == "verify":
+        import json as _json
+        from pyfasm.verifier import verify_compiler_selfcheck, verify_target
+
+        if args.self_check or (not args.source and not args.package):
+            vrep = verify_compiler_selfcheck(python_executable=args.python_executable)
+        elif args.package:
+            vrep = verify_target(
+                args.package,
+                is_package=True,
+                target=args.target,
+                python_executable=args.python_executable,
+                profile=args.profile,
+                differential=not args.no_run,
+                include_stdlib=not args.no_stdlib,
+                probe_expr=args.expr,
+            )
+        else:
+            vrep = verify_target(
+                args.source,
+                is_package=False,
+                target=args.target,
+                python_executable=args.python_executable,
+                profile=args.profile,
+                differential=not args.no_run,
+                include_stdlib=not args.no_stdlib,
+            )
+
+        if args.json:
+            print(_json.dumps(vrep.to_dict(), indent=2, ensure_ascii=False))
+        else:
+            print(vrep.format_text())
+        return 0 if vrep.passed else 1
 
     py_ver_opt = getattr(args, "python_version", None)
     compiler = PyFasmCompiler(py_version=py_ver_opt)

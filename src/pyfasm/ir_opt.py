@@ -374,6 +374,16 @@ def _eval_scalar_float(op: str, a: float, b: float) -> Optional[float]:
         return None
 
 
+_INV_CMP: Dict[str, str] = {
+    "==": "!=",
+    "!=": "==",
+    "<": ">=",
+    "<=": ">",
+    ">": "<=",
+    ">=": "<",
+}
+
+
 def _eval_cmp(op: str, a: Union[int, float, bool], b: Union[int, float, bool]) -> bool:
     if op == "==":
         return a == b
@@ -465,21 +475,44 @@ def _pass_ssa_peephole_and_fold(fn: ir.IRFunction) -> bool:
                 new_insts.append(ir.ConstInt(dst=inst.dst, value=int(bool(consts[inst.src.slot_id])), span=sp))
                 changed = True
                 continue
-            if isinstance(inst, ir.ScalarUnaryOp) and inst.operand.slot_id in consts:
-                ov = consts[inst.operand.slot_id]
-                folded: Optional[ir.IRInst] = None
-                if inst.dst.ir_type == ir.IRType.BOOL and inst.op == "not":
-                    folded = ir.ConstBool(dst=inst.dst, value=not bool(ov), span=sp)
-                elif inst.dst.ir_type == ir.IRType.INT64 and isinstance(ov, int) and not isinstance(ov, bool):
-                    nv = -ov if inst.op == "-" else (~ov if inst.op == "~" else None)
-                    if nv is not None and _INT64_MIN <= nv <= _INT64_MAX:
-                        folded = ir.ConstInt(dst=inst.dst, value=nv, span=sp)
-                elif inst.dst.ir_type == ir.IRType.FLOAT64 and isinstance(ov, float) and inst.op == "-":
-                    folded = ir.ConstFloat(dst=inst.dst, value=-ov, span=sp)
-                if folded is not None:
-                    new_insts.append(folded)
-                    changed = True
-                    continue
+            if isinstance(inst, ir.ScalarUnaryOp):
+                ov = consts.get(inst.operand.slot_id)
+                if ov is not None:
+                    folded: Optional[ir.IRInst] = None
+                    if inst.dst.ir_type == ir.IRType.BOOL and inst.op == "not":
+                        folded = ir.ConstBool(dst=inst.dst, value=not bool(ov), span=sp)
+                    elif inst.dst.ir_type == ir.IRType.INT64 and isinstance(ov, int) and not isinstance(ov, bool):
+                        nv = -ov if inst.op == "-" else (~ov if inst.op == "~" else None)
+                        if nv is not None and _INT64_MIN <= nv <= _INT64_MAX:
+                            folded = ir.ConstInt(dst=inst.dst, value=nv, span=sp)
+                    elif inst.dst.ir_type == ir.IRType.FLOAT64 and isinstance(ov, float) and inst.op == "-":
+                        folded = ir.ConstFloat(dst=inst.dst, value=-ov, span=sp)
+                    if folded is not None:
+                        new_insts.append(folded)
+                        changed = True
+                        continue
+                elif inst.dst.ir_type == ir.IRType.BOOL and inst.op == "not" and inst.operand.slot_id in single_defs:
+                    inner = single_defs[inst.operand.slot_id]
+                    if (
+                        isinstance(inner, ir.ScalarUnaryOp)
+                        and inner.op == "not"
+                        and inner.operand.ir_type == ir.IRType.BOOL
+                        and def_counts.get(inner.operand.slot_id, 0) == 1
+                    ):
+                        new_insts.append(ir.CopyVal(dst=inst.dst, src=inner.operand, span=sp))
+                        changed = True
+                        continue
+                    if (
+                        isinstance(inner, ir.ScalarCmp)
+                        and def_counts.get(inner.lhs.slot_id, 0) == 1
+                        and def_counts.get(inner.rhs.slot_id, 0) == 1
+                        and (inner.lhs.ir_type != ir.IRType.FLOAT64 or inner.op in ("==", "!="))
+                    ):
+                        new_insts.append(
+                            ir.ScalarCmp(dst=inst.dst, op=_INV_CMP[inner.op], lhs=inner.lhs, rhs=inner.rhs, span=sp)
+                        )
+                        changed = True
+                        continue
 
             if isinstance(inst, ir.ScalarBinOp):
                 ls, rs = inst.lhs.slot_id, inst.rhs.slot_id
@@ -566,11 +599,27 @@ def _pass_ssa_peephole_and_fold(fn: ir.IRFunction) -> bool:
                 changed = True
                 continue
 
-            # 2. Box(x) -> Unbox(y) fusion
+            # 2. Box(x) -> Unbox(y) fusion (matching types & direct truthiness check on unboxed scalars)
             if isinstance(inst, ir.Unbox) and inst.src.slot_id in boxes:
                 unb = boxes[inst.src.slot_id]
                 if unb.ir_type == inst.dst.ir_type:
                     new_insts.append(ir.CopyVal(dst=inst.dst, src=unb, span=sp))
+                    changed = True
+                    continue
+                if inst.dst.ir_type == ir.IRType.BOOL and unb.ir_type == ir.IRType.INT64:
+                    z_slot = fn.new_slot(f"opt_nz_{inst.dst.slot_id}", ir.IRType.INT64)
+                    new_insts.append(ir.ConstInt(dst=z_slot, value=0, span=sp))
+                    new_insts.append(ir.ScalarCmp(dst=inst.dst, op="!=", lhs=unb, rhs=z_slot, span=sp))
+                    consts[z_slot.slot_id] = 0
+                    def_counts[z_slot.slot_id] = 1
+                    changed = True
+                    continue
+                if inst.dst.ir_type == ir.IRType.BOOL and unb.ir_type == ir.IRType.FLOAT64:
+                    zf_slot = fn.new_slot(f"opt_fnz_{inst.dst.slot_id}", ir.IRType.FLOAT64)
+                    new_insts.append(ir.ConstFloat(dst=zf_slot, value=0.0, span=sp))
+                    new_insts.append(ir.ScalarCmp(dst=inst.dst, op="!=", lhs=unb, rhs=zf_slot, span=sp))
+                    consts[zf_slot.slot_id] = 0.0
+                    def_counts[zf_slot.slot_id] = 1
                     changed = True
                     continue
 
@@ -583,6 +632,22 @@ def _pass_ssa_peephole_and_fold(fn: ir.IRFunction) -> bool:
                     ir.IRType.FLOAT64,
                     ir.IRType.BOOL,
                 ):
+                    new_insts.append(ir.ScalarCmp(dst=inst.dst, op=inst.op, lhs=lu, rhs=ru, span=sp))
+                    changed = True
+                    continue
+                if (
+                    lu is not None
+                    and ru is not None
+                    and {lu.ir_type, ru.ir_type} == {ir.IRType.INT64, ir.IRType.BOOL}
+                ):
+                    if lu.ir_type == ir.IRType.BOOL:
+                        li = fn.new_slot(f"opt_bi_{inst.dst.slot_id}", ir.IRType.INT64)
+                        new_insts.append(ir.BoolToInt(dst=li, src=lu, span=sp))
+                        lu = li
+                    if ru.ir_type == ir.IRType.BOOL:
+                        ri = fn.new_slot(f"opt_bi_{inst.dst.slot_id}", ir.IRType.INT64)
+                        new_insts.append(ir.BoolToInt(dst=ri, src=ru, span=sp))
+                        ru = ri
                     new_insts.append(ir.ScalarCmp(dst=inst.dst, op=inst.op, lhs=lu, rhs=ru, span=sp))
                     changed = True
                     continue
@@ -929,3 +994,76 @@ def optimize_ir_program(program: ir.IRProgram) -> ir.IRProgram:
             optimize_ir_function(fn)
     ir.verify_ir_program(program)
     return program
+
+
+def compute_scalar_stack_groups(fn: ir.IRFunction, excluded_slot_ids: Set[int]) -> Dict[int, int]:
+    """Map single-block unboxed stack slots with disjoint intervals onto shared canonical slot IDs."""
+    def_counts: Dict[int, int] = {}
+    pinned: Set[int] = set(excluded_slot_ids)
+    for p in fn.params:
+        pinned.add(p.slot_id)
+        def_counts[p.slot_id] = def_counts.get(p.slot_id, 0) + 1
+    if fn.vararg_slot is not None:
+        pinned.add(fn.vararg_slot.slot_id)
+        def_counts[fn.vararg_slot.slot_id] = def_counts.get(fn.vararg_slot.slot_id, 0) + 1
+    if fn.kwarg_slot is not None:
+        pinned.add(fn.kwarg_slot.slot_id)
+        def_counts[fn.kwarg_slot.slot_id] = def_counts.get(fn.kwarg_slot.slot_id, 0) + 1
+
+    block_refs: Dict[int, Set[str]] = {}
+    slot_types: Dict[int, ir.IRType] = {}
+    for s in fn.slots:
+        slot_types[s.slot_id] = s.ir_type
+
+    for lbl, blk in fn.blocks.items():
+        for inst in blk.instructions:
+            for d in _inst_extra_defs(inst):
+                def_counts[d.slot_id] = def_counts.get(d.slot_id, 0) + 1
+                block_refs.setdefault(d.slot_id, set()).add(lbl)
+                slot_types.setdefault(d.slot_id, d.ir_type)
+            for rv in _inst_reads(inst):
+                block_refs.setdefault(rv.slot_id, set()).add(lbl)
+
+    rep_map: Dict[int, int] = {}
+    for lbl, blk in fn.blocks.items():
+        intervals: Dict[int, List[int]] = {}
+        for idx, inst in enumerate(blk.instructions):
+            for rv in _inst_reads(inst):
+                sid = rv.slot_id
+                if (
+                    sid not in pinned
+                    and def_counts.get(sid, 0) == 1
+                    and len(block_refs.get(sid, ())) == 1
+                    and slot_types.get(sid) in (ir.IRType.INT64, ir.IRType.FLOAT64, ir.IRType.BOOL)
+                ):
+                    iv = intervals.get(sid)
+                    if iv is not None and idx > iv[1]:
+                        iv[1] = idx
+            for d in _inst_extra_defs(inst):
+                sid = d.slot_id
+                if (
+                    sid not in pinned
+                    and def_counts.get(sid, 0) == 1
+                    and len(block_refs.get(sid, ())) == 1
+                    and slot_types.get(sid) in (ir.IRType.INT64, ir.IRType.FLOAT64, ir.IRType.BOOL)
+                ):
+                    iv = intervals.get(sid)
+                    if iv is None:
+                        intervals[sid] = [idx, idx]
+                    elif idx < iv[0]:
+                        iv[0] = idx
+
+        # Linear-scan interval coloring for 8-byte stack slots within this block
+        bins: List[Tuple[int, int]] = []  # (rep_slot_id, end_idx)
+        for sid, (start_idx, end_idx) in sorted(intervals.items(), key=lambda kv: (kv[1][0], kv[1][1], kv[0])):
+            placed = False
+            for b_i, (rep_sid, b_end) in enumerate(bins):
+                if b_end < start_idx:
+                    bins[b_i] = (rep_sid, end_idx)
+                    rep_map[sid] = rep_sid
+                    placed = True
+                    break
+            if not placed:
+                bins.append((sid, end_idx))
+                rep_map[sid] = sid
+    return rep_map

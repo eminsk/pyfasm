@@ -13,6 +13,12 @@ jobs:
         include:
           - name: CPython 3.8
             python: "3.8"
+          - name: CPython 3.9
+            python: "3.9"
+          - name: CPython 3.10
+            python: "3.10"
+          - name: CPython 3.11
+            python: "3.11"
           - name: CPython 3.12
             python: "3.12"
           - name: CPython 3.13
@@ -23,6 +29,8 @@ jobs:
             python: "3.14"
           - name: CPython 3.14 free-threaded
             python: "3.14t"
+          - name: CPython 3.15
+            python: "3.15"
           - name: CPython 3.15 free-threaded
             python: "3.15t"
           - name: CPython 3.16
@@ -31,8 +39,12 @@ jobs:
             python: "3.16t"
           - name: PyPy 3.8
             python: pypy3.8
+          - name: PyPy 3.9
+            python: pypy3.9
           - name: PyPy 3.10
             python: pypy3.10
+          - name: PyPy 3.11
+            python: pypy3.11
           - name: PyPy 3.12
             python: pypy3.12
     steps:
@@ -44,10 +56,12 @@ jobs:
         with:
           enable-cache: true
 
-      - name: Run experimental suite
+      - name: Run experimental verifier and differential suite
         env:
           PYTHONUTF8: "1"
-        run: uv run --locked --python ${{ matrix.python }} pytest -q
+        run: |
+          uv run --locked --python ${{ matrix.python }} pyfasm verify --self-check
+          uv run --locked --python ${{ matrix.python }} pytest -q tests/test_differential_corpus.py tests/test_fasmg_ir_prototype.py tests/test_ir_optimizer_and_cross_os.py
 
   linux-cross-ir:
     name: Ubuntu Linux Cross-OS IR & ELF64 Suite
@@ -61,7 +75,38 @@ jobs:
         with:
           enable-cache: true
 
-      - name: Run IR, ELF64, Mach-O64, AArch64, and pure-fasmg checks
+      - name: Run IR, ELF64, Mach-O64, AArch64, verifier, and pure-fasmg checks
         env:
           PYTHONUTF8: "1"
-        run: uv run --locked --python 3.12 pytest -q tests/test_fasmg_ir_prototype.py tests/test_ir_optimizer_and_cross_os.py tests/test_advanced_compiler_features.py
+        run: |
+          uv run --locked --python 3.12 pyfasm verify --self-check
+          uv run --locked --python 3.12 pytest -q tests/test_fasmg_ir_prototype.py tests/test_ir_optimizer_and_cross_os.py tests/test_advanced_compiler_features.py tests/test_verifier.py
+
+  posix-runtime-flavors:
+    name: ${{ matrix.os }} (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: No-GIL 3.13t
+            python: "3.13t"
+          - os: ubuntu-latest
+            label: PyPy 3.10
+            python: pypy3.10
+          - os: macos-15
+            label: ARM64 No-GIL 3.13t
+            python: "3.13t"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Verify compiler & differential self-check on runtime flavor
+        env:
+          PYTHONUTF8: "1"
+        run: uv run --locked --python ${{ matrix.python }} pyfasm verify --self-check

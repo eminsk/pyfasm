@@ -121,13 +121,23 @@ runpy.run_path(str(entry), run_name="__main__")
             if onefile:
                 sh_cmd = (
                     f'export PYTHONUNBUFFERED=1; '
-                    f'APP_DIR="$HOME/.cache/pyfasm/{app_name_safe}"; '
-                    f'if [ ! -f "$APP_DIR/.stamp" ]; then '
-                    f'mkdir -p "$APP_DIR" && '
-                    f'(unzip -oq /proc/self/exe -d "$APP_DIR" 2>/dev/null || '
-                    f'python3 -m zipfile -e /proc/self/exe "$APP_DIR" 2>/dev/null || '
-                    f'tar -xf /proc/self/exe -C "$APP_DIR" 2>/dev/null) && '
-                    f'chmod +x "$APP_DIR/run.sh" 2>/dev/null && touch "$APP_DIR/.stamp"; fi; '
+                    f'BASE_CACHE="$HOME/.cache/pyfasm"; '
+                    f'APP_DIR="$BASE_CACHE/{app_name_safe}"; '
+                    f'if [ ! -f "$APP_DIR/.stamp" ] || [ ! -f "$APP_DIR/run.sh" ]; then '
+                    f'mkdir -p "$BASE_CACHE"; '
+                    f'LOCK="$BASE_CACHE/.{app_name_safe}.lock"; '
+                    f'N=0; while ! mkdir "$LOCK" 2>/dev/null; do '
+                    f'[ -f "$APP_DIR/.stamp" ] && [ -f "$APP_DIR/run.sh" ] && break; '
+                    f'N=$((N+1)); [ "$N" -gt 600 ] && rmdir "$LOCK" 2>/dev/null; sleep 0.05; done; '
+                    f'if [ ! -f "$APP_DIR/.stamp" ] || [ ! -f "$APP_DIR/run.sh" ]; then '
+                    f'STAGE="$BASE_CACHE/.stage_{app_name_safe}_$$"; '
+                    f'rm -rf "$STAGE" 2>/dev/null; mkdir -p "$STAGE" && '
+                    f'((unzip -oq /proc/self/exe -d "$STAGE" 2>/dev/null && [ -f "$STAGE/run.sh" ]) || '
+                    f'(python3 -m zipfile -e /proc/self/exe "$STAGE" 2>/dev/null && [ -f "$STAGE/run.sh" ]) || '
+                    f'(tar -xf /proc/self/exe -C "$STAGE" 2>/dev/null && [ -f "$STAGE/run.sh" ])) && '
+                    f'chmod +x "$STAGE/run.sh" 2>/dev/null && touch "$STAGE/.stamp" && '
+                    f'rm -rf "$APP_DIR" 2>/dev/null && mv "$STAGE" "$APP_DIR"; '
+                    f'fi; rmdir "$LOCK" 2>/dev/null; fi; '
                     f'exec "$APP_DIR/run.sh" "$@"'
                 )
             else:
@@ -200,13 +210,23 @@ start:
             if onefile:
                 sh_cmd = (
                     f'export PYTHONUNBUFFERED=1; '
-                    f'APP_DIR="$HOME/Library/Caches/pyfasm/{app_name_safe}"; '
-                    f'if [ ! -f "$APP_DIR/.stamp" ]; then '
-                    f'mkdir -p "$APP_DIR" && '
-                    f'((unzip -oq "$0" -d "$APP_DIR" 2>/dev/null; [ -f "$APP_DIR/run.sh" ]) || '
-                    f'(tar -xf "$0" -C "$APP_DIR" 2>/dev/null; [ -f "$APP_DIR/run.sh" ])) && '
-                    f'chmod +x "$APP_DIR/run.sh" 2>/dev/null && touch "$APP_DIR/.stamp"; fi; '
-                    f'exec "$APP_DIR/run.sh" "$@"'
+                    f'BASE_CACHE="$HOME/Library/Caches/pyfasm"; '
+                    f'APP_DIR="$BASE_CACHE/{app_name_safe}"; '
+                    f'if [ ! -f "$APP_DIR/.stamp" ] || [ ! -f "$APP_DIR/run.sh" ]; then '
+                    f'mkdir -p "$BASE_CACHE"; '
+                    f'LOCK="$BASE_CACHE/.{app_name_safe}.lock"; '
+                    f'N=0; while ! mkdir "$LOCK" 2>/dev/null; do '
+                    f'[ -f "$APP_DIR/.stamp" ] && [ -f "$APP_DIR/run.sh" ] && break; '
+                    f'N=$((N+1)); [ "$N" -gt 600 ] && rmdir "$LOCK" 2>/dev/null; sleep 0.05; done; '
+                    f'if [ ! -f "$APP_DIR/.stamp" ] || [ ! -f "$APP_DIR/run.sh" ]; then '
+                    f'STAGE="$BASE_CACHE/.stage_{app_name_safe}_$$"; '
+                    f'rm -rf "$STAGE" 2>/dev/null; mkdir -p "$STAGE" && '
+                    f'((unzip -oq "$0" -d "$STAGE" 2>/dev/null && [ -f "$STAGE/run.sh" ]) || '
+                    f'(tar -xf "$0" -C "$STAGE" 2>/dev/null && [ -f "$STAGE/run.sh" ])) && '
+                    f'chmod +x "$STAGE/run.sh" 2>/dev/null && touch "$STAGE/.stamp" && '
+                    f'rm -rf "$APP_DIR" 2>/dev/null && mv "$STAGE" "$APP_DIR"; '
+                    f'fi; rmdir "$LOCK" 2>/dev/null; fi; '
+                    f'[ -f "$APP_DIR/run.sh" ] && exec "$APP_DIR/run.sh" "$@"'
                 )
             else:
                 sh_cmd = (
@@ -448,11 +468,11 @@ section '.data' data readable writeable
     env_unbuf_name  db 'PYTHONUNBUFFERED', 0
     env_unbuf_val   db '1', 0
 
-    ; Keep the extraction branch separate from the final call.  User
-    ; arguments are transported through _PYFASM_COMMAND_LINE and decoded by
-    ; the payload bootstrap; they must never become cmd.exe source text.
-    cmd_prefix      du 'cmd.exe /d /c if not exist "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}\\{stamp_file}" (if not exist "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}" mkdir "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}" & tar -xf "', 0
-    cmd_mid         du '" -C "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}" && echo 1 > "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}\\{stamp_file}") & call "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}\\run.bat"', 0
+    ; Keep extraction isolated inside a locked staging directory and swap atomically so
+    ; concurrent cold launches cannot observe partially unpacked payloads.  User
+    ; arguments remain in _PYFASM_COMMAND_LINE and never enter cmd.exe syntax.
+    cmd_prefix      du 'cmd.exe /d /c if not exist "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}\\{stamp_file}" ((if not exist "%LOCALAPPDATA%\\pyfasm\\apps" mkdir "%LOCALAPPDATA%\\pyfasm\\apps") & 2>nul mkdir "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}.lock" & if not errorlevel 1 ((if exist "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}.tmp" rmdir /s /q "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}.tmp") & mkdir "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}.tmp" & tar -xf "', 0
+    cmd_mid         du '" -C "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}.tmp" && (if exist "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}.tmp\\run.bat" ((echo 1 > "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}.tmp\\{stamp_file}") & (if exist "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}" rmdir /s /q "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}") & move "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}.tmp" "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}" >nul)) & rmdir "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}.lock" 2>nul) else (for /L %I in (1,1,30) do @if not exist "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}\\{stamp_file}" ping -n 2 127.0.0.1 >nul)) & call "%LOCALAPPDATA%\\pyfasm\\apps\\{app_name_safe}\\run.bat"', 0
     command_env     du '_PYFASM_COMMAND_LINE', 0
 
     sz_self_exe     rw 32768

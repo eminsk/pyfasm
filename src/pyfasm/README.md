@@ -117,9 +117,10 @@ pyfasm64 compile fast_math.py --profile pure-fasmg --target linux -o fast_math.e
 
 ### Auxiliary Commands
 
+* **`pyfasm64 verify [source] [-p PKG] [--self-check] [--python PY] [--profile ...] [--target ...] [--no-run] [--json]`**: Audit compiler ABI invariants (volatile register safety, binary W^X/signatures, optimizer equivalence) and differentially verify projects or installed third-party packages against host Python.
 * **`pyfasm64 check <source> [--profile ...] [--target ...] [--strict]`**: Validate syntax (`E1001`), targets (`E1003`), and backend IR lowering (`E2001`–`E3001`) without assembling.
 * **`pyfasm64 emit-asm <source> [--profile ...] [--target ...] [--callback-policy ...] [-o out.asm]`**: Emit `fasmg` / FASM assembly or AArch64 `.s` listing for all profiles.
-* **`pyfasm64 bundle <project_dir> -o App.exe [--include-venv] [--dir-mode]`**: Package existing environments behind a native FASM bootstrapper.
+* **`pyfasm64 bundle <project_dir> -o App.exe [--include-runtime] [--include-venv] [--dir-mode]`**: Package existing CPython/Conda environments behind a native FASM bootstrapper with atomic locked onefile extraction.
 * **`pyfasm64 clean [path] [--all | --apps | --dry-run]`**: Purge local `asm/` artifacts and `%LOCALAPPDATA%\pyfasm` / `obj_cache`.
 * **`pyfasm64 docs [--ru] [--open]`**: Open built-in documentation in terminal or browser.
 
@@ -156,7 +157,7 @@ pyfasm64 compile fast_math.py --profile pure-fasmg --target linux -o fast_math.e
 
 ## Verification & Platform Matrix
 
-* **Windows x64 Host Verification:** **`1008 passed, 5 skipped`** via `uv run pytest` (1 macOS Mach-O skip on Windows host + 4 local missing demo fixture files in `test_ui_analyzer.py`), covering all IR optimizer passes, PE64 `.pdata`/`.xdata` unwind tables, incremental shard cache, 50k iteration refcount/RSS checks, 8-thread concurrency, callback policies, and differential CPython parity.
+* **Windows x64 Host Verification:** **`1019 passed, 5 skipped`** via `uv run pytest` (1 macOS Mach-O skip on Windows host + 4 local missing demo fixture files in `test_ui_analyzer.py`), covering all IR optimizer passes, PE64 `.pdata`/`.xdata` unwind tables, incremental shard cache, 50k iteration refcount/RSS checks, 8-thread concurrency, callback policies, compiler ABI self-checks, and differential CPython/PyPy/No-GIL parity.
 * **Linux, Intel macOS & Apple Silicon:** Structural binary generation (`ELF64 x64/ARM64`, `Mach-O64`, 16 KB-aligned `macos-arm64` + SHA-256 `LC_CODE_SIGNATURE`, `macos-universal`, `.app`, `DWARF-4`) is verified locally; native runner execution on `ubuntu-latest`, `macos-15` (ARM64), and `macos-15-intel` is configured in [`.github/workflows/ci-cross-os.yml`](https://github.com/eminsk/pyfasm/blob/main/.github/workflows/ci-cross-os.yml). See [Compatibility Matrix](https://github.com/eminsk/pyfasm/blob/main/docs/COMPATIBILITY_MATRIX.md) for the exact per-operation contract.
 
 ---

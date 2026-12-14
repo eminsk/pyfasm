@@ -51,6 +51,7 @@ jobs:
           OUT_CP="$("$WORK/math_cp.elf")"
           echo "compiled-python stdout: $OUT_CP"
           test "$OUT_CP" = "$(uv run --locked --python 3.12 python "$WORK/math_check.py")"
+          uv run --locked --python 3.12 pyfasm verify --self-check
 
       - name: Run cross-OS compiler & differential tests
         run: |
@@ -100,6 +101,7 @@ jobs:
           uv run --locked --python 3.12 python -m pyfasm compile "$WORK/proj" --target macos-arm64 --profile compiled-python --app-bundle --gui -o "$WORK/TestBundle"
           codesign --verify --strict --verbose=2 "$WORK/TestBundle.app"
           test -f "$WORK/TestBundle.app/Contents/Info.plist"
+          uv run --locked --python 3.12 pyfasm verify --self-check
 
       - name: Run Apple Silicon Mach-O and differential test suite
         run: |
@@ -117,20 +119,43 @@ jobs:
       - name: Sync Python 3.12 environment
         run: uv sync --locked --python 3.12
 
-      - name: Verify pure macOS x64 compilation and cross-OS tests
+      - name: Verify pure, pure-fasmg, compiled-python, and self-check on macOS x64
         run: |
           set -euo pipefail
           WORK="$(mktemp -d)"
           cat > "$WORK/hello.py" <<'EOF'
+          def step(n: int) -> int:
+              return (-n) // 3
+
           def main() -> int:
-              print(40 + 2)
+              total = 0
+              for i in range(1, 10):
+                  total += step(i)
+              print(total)
               return 0
+
+          if __name__ == "__main__":
+              main()
           EOF
           uv run --locked --python 3.12 python -m pyfasm compile "$WORK/hello.py" --target macos --profile pure -o "$WORK/hello.macho"
           codesign --verify --strict "$WORK/hello.macho"
           OUT_X64="$("$WORK/hello.macho")"
           echo "macos x64 pure stdout: $OUT_X64"
-          test "$OUT_X64" = "42"
+          test "$OUT_X64" = "$(uv run --locked --python 3.12 python "$WORK/hello.py")"
+
           uv run --locked --python 3.12 python -m pyfasm emit-asm "$WORK/hello.py" --target macos --profile pure-fasmg -o "$WORK/hello_fasmg.asm"
           test -s "$WORK/hello_fasmg.asm"
+          uv run --locked --python 3.12 python -m pyfasm compile "$WORK/hello.py" --target macos --profile pure-fasmg -o "$WORK/hello_pure_fasmg.macho"
+          codesign --verify --strict "$WORK/hello_pure_fasmg.macho"
+          OUT_PF="$("$WORK/hello_pure_fasmg.macho")"
+          echo "macos x64 pure-fasmg stdout: $OUT_PF"
+          test "$OUT_PF" = "$OUT_X64"
+
+          uv run --locked --python 3.12 python -m pyfasm compile "$WORK/hello.py" --target macos --profile compiled-python -o "$WORK/hello_cp.macho"
+          codesign --verify --strict "$WORK/hello_cp.macho"
+          OUT_CP="$("$WORK/hello_cp.macho")"
+          echo "macos x64 compiled-python stdout: $OUT_CP"
+          test "$OUT_CP" = "$OUT_X64"
+
+          uv run --locked --python 3.12 pyfasm verify --self-check
           uv run --locked --python 3.12 pytest -q tests/test_portable_callback_errors.py tests/test_fasmg_ir_prototype.py tests/test_ir_optimizer_and_cross_os.py tests/test_advanced_compiler_features.py

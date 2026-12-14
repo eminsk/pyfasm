@@ -341,7 +341,7 @@ class PyFasmCompiler:
         return parsed_mod, modular_files, asm_code
 
     def _collect_project_ir_sources(self, src_file: Path, project_dir: Path, source_is_dir: bool) -> List[Tuple[str, str, str, bool]]:
-        entry_code = src_file.read_text(encoding="utf-8")
+        entry_code = src_file.read_text(encoding="utf-8-sig")
         modules: List[Tuple[str, str, str, bool]] = [("__main__", entry_code, str(src_file), False)]
         if not source_is_dir:
             return modules
@@ -359,7 +359,7 @@ class PyFasmCompiler:
             if not parts:
                 continue
             mod_name = ".".join(parts)
-            modules.append((mod_name, py_path.read_text(encoding="utf-8"), str(py_path), is_pkg))
+            modules.append((mod_name, py_path.read_text(encoding="utf-8-sig"), str(py_path), is_pkg))
         return modules
 
     def check_file(
@@ -397,7 +397,7 @@ class PyFasmCompiler:
             from pyfasm.fasmg_backend import target_os_family
             from pyfasm.pure_fasmg_backend import PureFasmgBackend
 
-            code = src_file.read_text(encoding="utf-8")
+            code = src_file.read_text(encoding="utf-8-sig")
             try:
                 ast.parse(code, filename=str(src_file))
                 PureFasmgBackend(target=target_os_family(target)).generate_pure_exe(
@@ -465,7 +465,7 @@ class PyFasmCompiler:
             from pyfasm.fasmg_backend import target_os_family
             from pyfasm.pure_fasmg_backend import PureFasmgBackend
 
-            code = src_file.read_text(encoding="utf-8")
+            code = src_file.read_text(encoding="utf-8-sig")
             try:
                 ast.parse(code, filename=str(src_file))
                 asm_code = PureFasmgBackend(target=target_os_family(target)).generate_pure_exe(
@@ -581,7 +581,7 @@ class PyFasmCompiler:
                 if output_binary
                 else ((src.parent if not src.is_dir() else src) / f"{default_stem}{ext}").resolve()
             )
-            code = src_file.read_text(encoding="utf-8")
+            code = src_file.read_text(encoding="utf-8-sig")
             backend = PureFasmgBackend(target=os_fam)
             try:
                 ast.parse(code, filename=str(src_file))
@@ -600,6 +600,12 @@ class PyFasmCompiler:
                     os.chmod(out_bin, 0o755)
                 except OSError:
                     pass
+                if os_fam == "macos" and sys.platform == "darwin":
+                    import shutil
+                    import subprocess
+                    cs = shutil.which("codesign")
+                    if cs:
+                        subprocess.run([cs, "--force", "--sign", "-", str(out_bin)], capture_output=True, check=False)
             return ok, (str(out_bin) if ok else ""), log
 
         if prof == "compiled-python":

@@ -836,7 +836,7 @@ class ProjectDependencyAnalyzer:
 
     @staticmethod
     def _parse_imports_from_source(source: str, mod_name: str, is_pkg: bool) -> List[str]:
-        tree = ast.parse(source)
+        tree = ast.parse(source.lstrip("\ufeff"))
         found: List[str] = []
         pkg_ctx = mod_name if is_pkg else (mod_name.rpartition(".")[0] if "." in mod_name else "")
 
@@ -987,7 +987,7 @@ class ProjectDependencyAnalyzer:
         seen_top_pkgs: Set[str] = set()
         queue: List[Tuple[str, bool]] = []  # (mod_name, enqueue_parent_pkgs)
 
-        entry_src = entry_p.read_text(encoding="utf-8")
+        entry_src = entry_p.read_text(encoding="utf-8-sig")
         plan.compiled_modules.append(
             DiscoveredModule(
                 name="__main__",
@@ -1126,7 +1126,7 @@ class ProjectDependencyAnalyzer:
                     )
                 )
             else:
-                src_text = path.read_text(encoding="utf-8", errors="ignore")
+                src_text = path.read_text(encoding="utf-8-sig", errors="ignore")
                 rel_base = mod_name.replace(".", "/")
                 rel_dest = f"{rel_base}/__init__.py" if is_pkg else f"{rel_base}.py"
                 plan.compiled_modules.append(
@@ -1199,7 +1199,7 @@ class ProjectDependencyAnalyzer:
         # Scan transitive PE/ELF/Mach-O native library dependencies across discovered extensions & libs
         binary_roots: List[Path] = [a.src for a in plan.assets if a.src.suffix.lower() in _COMPILED_BIN_SUFFIXES]
         binary_roots.extend(a.src for a in plan.dlls)
-        extra_dll_search = [self.python_base, self.dlls_dir, *site_roots]
+        extra_dll_search = [self.python_base, self.dlls_dir, self.python_base / "Library" / "bin", self.python_base / "lib", *site_roots]
         for a in list(plan.assets) + list(plan.dlls):
             if a.src.parent not in extra_dll_search:
                 extra_dll_search.append(a.src.parent)

@@ -4611,7 +4611,7 @@ def lower_python_to_ir(
     optimize: bool = True,
 ) -> IRModule:
     """Parse Python source and lower it into a verified Dual-ABI `IRModule`."""
-    tree = ast.parse(source_code, filename=str(source_path))
+    tree = ast.parse(source_code.lstrip("\ufeff"), filename=str(source_path))
     mod = ASTToIRLowerer(module_name=module_name, source_path=str(source_path)).lower(
         tree, auto_call_main=auto_call_main
     )
@@ -4630,7 +4630,7 @@ def lower_project_to_ir_program(
     """Lower multiple `(module_name, source_code, origin_path, is_package)` modules into an `IRProgram`."""
     program = IRProgram(entry_module=entry_module)
     for mod_name, code, origin, is_pkg in module_sources:
-        tree = ast.parse(code, filename=str(origin))
+        tree = ast.parse(code.lstrip("\ufeff"), filename=str(origin))
         mod = ASTToIRLowerer(
             module_name=mod_name,
             source_path=str(origin),

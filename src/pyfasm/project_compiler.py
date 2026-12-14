@@ -315,6 +315,7 @@ class ProjectCompiler:
         icon_path: Optional[str] = None,
         target: str = "win64",
         app_bundle: bool = False,
+        optimize_ir: bool = True,
     ) -> CompileProjectResult:
         """Compile a Python script or multi-module project + packages to native Win64/Linux/macOS via `fasmg`."""
         try:
@@ -380,7 +381,7 @@ class ProjectCompiler:
             module_sources.append((dm.name, dm.source_code, dm.rel_dest or f"{dm.name}.py", dm.is_package))
 
         try:
-            prog = ir.lower_project_to_ir_program(module_sources, entry_module="__main__")
+            prog = ir.lower_project_to_ir_program(module_sources, entry_module="__main__", optimize=optimize_ir)
         except Exception as exc:
             return CompileProjectResult(
                 success=False,

@@ -45,7 +45,7 @@ class WindowsPythonRuntime:
         if not executable.is_file():
             raise ValueError(f"Project Python interpreter not found: {executable}")
         with tokenize.open(str(entry)) as source:
-            tree = ast.parse(source.read(), filename=str(entry))
+            tree = ast.parse(source.read().lstrip("\ufeff"), filename=str(entry))
         # Mandatory top-level imports only. Optional and function-local imports can
         # legitimately be unavailable; importing packages to test them has side effects.
         imports = set()
@@ -78,9 +78,7 @@ class WindowsPythonRuntime:
         self.entry = entry.resolve()
         if not (self.base / 'python.exe').is_file():
             raise ValueError(f"Base Python installation lacks python.exe: {self.base}")
-        # Do not copy a conda environment as if it had the CPython install layout.
-        if (self.base / 'conda-meta').is_dir():
-            raise ValueError("Conda Python runtime collection is not supported yet; select a CPython installation.")
+        self.is_conda = (self.base / 'conda-meta').is_dir()
 
     def files(self) -> Iterator[Tuple[Path, str]]:
         """Yield runtime paths; native DLLs, plugins, metadata and licenses are kept."""
@@ -89,6 +87,18 @@ class WindowsPythonRuntime:
                 yield path, '_runtime/' + path.name
         roots = [(Path(self.info['stdlib']), '_runtime/Lib', True)]
         roots.extend((self.base / name, '_runtime/' + name, False) for name in ('DLLs', 'tcl'))
+        if getattr(self, 'is_conda', False):
+            for sub_src, sub_dst in (
+                ('Library/bin', '_runtime/Library/bin'),
+                ('Library/ssl', '_runtime/Library/ssl'),
+                ('conda-meta', '_runtime/conda-meta'),
+            ):
+                cand_dir = self.base / sub_src
+                if cand_dir.is_dir():
+                    roots.append((cand_dir, sub_dst, False))
+            for tcl_cand in sorted((self.base / 'Library' / 'lib').glob('tcl*')) + sorted((self.base / 'Library' / 'lib').glob('tk*')):
+                if tcl_cand.is_dir():
+                    roots.append((tcl_cand, '_runtime/tcl/' + tcl_cand.name, False))
         roots.extend((Path(site), '_runtime/Lib/site-packages', False) for site in self.info['sites'])
         # Path-only editable installs add source directories to sys.path. Copy
         # those sources into the bundled site-packages instead of retaining an
@@ -135,7 +145,7 @@ class WindowsPythonRuntime:
             '@echo off\r\nsetlocal\r\ncd /d "%~dp0"\r\n'
             'set "PYTHONHOME=%~dp0_runtime"\r\n'
             'set "PYTHONPATH="\r\nset "PYTHONNOUSERSITE=1"\r\n'
-            'set "PATH=%~dp0_runtime;%~dp0_runtime\\DLLs;%PATH%"\r\n'
+            'set "PATH=%~dp0_runtime;%~dp0_runtime\\DLLs;%~dp0_runtime\\Library\\bin;%PATH%"\r\n'
             '"%~dp0_runtime\\python.exe" -E -s "%~dp0_pyfasm_bootstrap.py"\r\n'
             'exit /b %errorlevel%\r\n'
         )
@@ -174,5 +184,8 @@ for pattern, variable in (("tcl*/init.tcl", "TCL_LIBRARY"), ("tk*/tk.tcl", "TK_L
     candidates = sorted(tcl_root.glob(pattern))
     if candidates:
         os.environ[variable] = str(candidates[-1].parent)
+cacert = root / "_runtime" / "Library" / "ssl" / "cacert.pem"
+if cacert.is_file() and "SSL_CERT_FILE" not in os.environ:
+    os.environ["SSL_CERT_FILE"] = str(cacert)
 runpy.run_path(str(entry), run_name="__main__")
 '''.replace('ENTRY', repr(entry.replace('\\', '/')), 1)

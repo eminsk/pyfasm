@@ -98,6 +98,7 @@ _PYAPI_SYMBOLS: Tuple[str, ...] = (
     "PySet_New",
     "PySet_Add",
     "PyDict_New",
+    "PyDict_GetItem",
     "PyDict_GetItemString",
     "PyDict_SetItem",
     "PyDict_SetItemString",
@@ -533,12 +534,16 @@ class FasmgPythonBackend:
         self._f64_pool: Dict[int, str] = {}
         self._pystr_obj_map: Dict[str, str] = {}
         self._pybytes_obj_map: Dict[str, Tuple[int, str]] = {}
+        self._pyint_obj_map: Dict[int, str] = {}
+        self._pyfloat_obj_map: Dict[int, str] = {}
+        self._pybool_obj_map: Dict[bool, str] = {}
         self._use_const_obj_cache: bool = False
         self._uid_counter: int = 0
         self._cur_gpr_regs: Dict[int, str] = {}
         self._cur_xmm_regs: Dict[int, str] = {}
         self._cur_slot_offsets: Dict[int, int] = {}
         self._cur_skip_old_decref: set[int] = set()
+        self._cur_const_scalars: Dict[int, Tuple[str, Any]] = {}
         self._cur_vec_base: int = 0
         self._cur_tb_off: int = 0
         self._cur_fn_cstr: str = ""
@@ -598,6 +603,9 @@ class FasmgPythonBackend:
         self._f64_pool.clear()
         self._pystr_obj_map.clear()
         self._pybytes_obj_map.clear()
+        self._pyint_obj_map.clear()
+        self._pyfloat_obj_map.clear()
+        self._pybool_obj_map.clear()
         self._uid_counter = 0
         self._func_debug_records.clear()
 
@@ -627,6 +635,24 @@ class FasmgPythonBackend:
         if bytes_lbl not in self._pybytes_obj_map:
             self._pybytes_obj_map[bytes_lbl] = (length, f"_pyco_b_{len(self._pybytes_obj_map)}")
         return self._pybytes_obj_map[bytes_lbl][1]
+
+    def _pyint_obj_slot(self, value: int) -> str:
+        if value not in self._pyint_obj_map:
+            self._pyint_obj_map[value] = f"_pyco_i_{len(self._pyint_obj_map)}"
+        return self._pyint_obj_map[value]
+
+    def _pyfloat_obj_slot(self, value: float) -> Tuple[str, str]:
+        f64_lbl = self._f64(value)
+        bits = struct.unpack("<Q", struct.pack("<d", value))[0]
+        if bits not in self._pyfloat_obj_map:
+            self._pyfloat_obj_map[bits] = f"_pyco_f_{len(self._pyfloat_obj_map)}"
+        return f64_lbl, self._pyfloat_obj_map[bits]
+
+    def _pybool_obj_slot(self, value: bool) -> str:
+        bval = bool(value)
+        if bval not in self._pybool_obj_map:
+            self._pybool_obj_map[bval] = f"_pyco_tf_{1 if bval else 0}"
+        return self._pybool_obj_map[bval]
 
     def _cstr(self, text: str) -> str:
         raw = text.encode("utf-8", errors="surrogatepass") + b"\x00"
@@ -935,27 +961,43 @@ class FasmgPythonBackend:
 
         param_ids = {p.slot_id for p in abi_params}
         skip_old_decref: set[int] = set()
+        const_scalars: Dict[int, Tuple[str, Any]] = {}
         for lbl, blk in fn.blocks.items():
-            if lbl in cycle_blocks:
-                continue
             for inst in blk.instructions:
                 dst = _ir_opt._inst_dst(inst)
+                if dst is not None and def_counts.get(dst.slot_id, 0) == 1:
+                    if isinstance(inst, ir.ConstInt):
+                        const_scalars[dst.slot_id] = ("int", int(inst.value))
+                    elif isinstance(inst, ir.ConstFloat):
+                        const_scalars[dst.slot_id] = ("float", float(inst.value))
+                    elif isinstance(inst, ir.ConstBool):
+                        const_scalars[dst.slot_id] = ("bool", bool(inst.value))
                 if (
-                    dst is not None
+                    lbl not in cycle_blocks
+                    and dst is not None
                     and dst.ir_type == ir.IRType.PYOBJ
                     and dst.slot_id not in param_ids
                     and def_counts.get(dst.slot_id, 0) == 1
                 ):
                     skip_old_decref.add(dst.slot_id)
+        self._cur_const_scalars = const_scalars
 
-        # Pack remaining stack-resident slots densely starting at [rbp - 40]
+        # Pack remaining stack-resident slots densely starting at [rbp - 40],
+        # coalescing non-overlapping single-block unboxed temporaries cleanly.
+        scalar_rep = _ir_opt.compute_scalar_stack_groups(fn, set(gpr_regs) | set(xmm_regs))
+        group_offs: Dict[int, int] = {}
         slot_offsets: Dict[int, int] = {}
         next_off = 40
         for s in fn.slots:
             if s.slot_id in gpr_regs or s.slot_id in xmm_regs:
                 continue
-            slot_offsets[s.slot_id] = next_off
-            next_off += 8
+            rep = scalar_rep.get(s.slot_id, s.slot_id)
+            if rep in group_offs:
+                slot_offsets[s.slot_id] = group_offs[rep]
+            else:
+                slot_offsets[s.slot_id] = next_off
+                group_offs[rep] = next_off
+                next_off += 8
 
         saved_gprs = sorted(set(gpr_regs.values()))
         saved_xmms = sorted(set(xmm_regs.values()))
@@ -1304,6 +1346,19 @@ class FasmgPythonBackend:
             return
 
         if isinstance(inst, ir.Box):
+            if self._use_const_obj_cache and inst.src.slot_id in self._cur_const_scalars:
+                ckind, cval = self._cur_const_scalars[inst.src.slot_id]
+                if ckind == "int":
+                    c_slot = self._pyint_obj_slot(cval)
+                elif ckind == "bool":
+                    c_slot = self._pybool_obj_slot(cval)
+                else:
+                    _, c_slot = self._pyfloat_obj_slot(cval)
+                out.append(f"    mov {a0}, qword [{c_slot}]")
+                out.append("    call qword [pyapi_Py_IncRef]")
+                out.append(f"    mov rax, qword [{c_slot}]")
+                self._emit_assign_pyobj(out, inst.dst, "rax")
+                return
             if inst.src.ir_type == ir.IRType.INT64:
                 self._load_gpr(out, a0, inst.src)
                 out.append("    call qword [pyapi_PyLong_FromLongLong]")
@@ -1423,9 +1478,16 @@ class FasmgPythonBackend:
 
         if isinstance(inst, ir.GetGlobal):
             lbl = self._cstr(inst.name)
-            out.append(f"    mov {a0}, qword [{mod_slot}]")
-            out.append(f"    lea {a1}, [{lbl}]")
-            out.append("    call _pyfasm_get_global_in")
+            if self._use_const_obj_cache:
+                key_slot = self._pystr_obj_slot(lbl)
+                out.append(f"    mov {a0}, qword [{mod_slot}]")
+                out.append(f"    mov {a1}, qword [{key_slot}]")
+                out.append(f"    lea {a2}, [{lbl}]")
+                out.append("    call _pyfasm_get_global_cached")
+            else:
+                out.append(f"    mov {a0}, qword [{mod_slot}]")
+                out.append(f"    lea {a1}, [{lbl}]")
+                out.append("    call _pyfasm_get_global_in")
             out.append("    test rax, rax")
             out.append(f"    jz {err_target}")
             self._emit_assign_pyobj(out, inst.dst, "rax")
@@ -1434,10 +1496,15 @@ class FasmgPythonBackend:
         if isinstance(inst, ir.GetAttr):
             lbl = self._cstr(inst.attr)
             out.append(f"    mov {a0}, qword [rbp - {self._slot_off(inst.obj)}]")
-            out.append(f"    lea {a1}, [{lbl}]")
             if getattr(inst, "allow_submodule_fallback", False):
+                out.append(f"    lea {a1}, [{lbl}]")
                 out.append("    call _pyfasm_import_from")
+            elif self._use_const_obj_cache:
+                attr_slot = self._pystr_obj_slot(lbl)
+                out.append(f"    mov {a1}, qword [{attr_slot}]")
+                out.append("    call qword [pyapi_PyObject_GetAttr]")
             else:
+                out.append(f"    lea {a1}, [{lbl}]")
                 out.append("    call qword [pyapi_PyObject_GetAttrString]")
             out.append("    test rax, rax")
             out.append(f"    jz {err_target}")
@@ -1914,8 +1981,8 @@ class FasmgPythonBackend:
         err_target: str,
         module_name: str = "__main__",
     ) -> None:
-        a0, a1, a2 = self._a(0), self._a(1), self._a(2)
-        a1_32, a2_32 = self._a32(1), self._a32(2)
+        a0, a1, a2, a3 = self._a(0), self._a(1), self._a(2), self._a(3)
+        a1_32, a2_32, a3_32 = self._a32(1), self._a32(2), self._a32(3)
         wrap_user = "__cls_" not in inst.func_name and not inst.func_name.endswith("_step")
         mod_lbl = self._cstr(module_name)
         if not inst.cells and not inst.pos_defaults and not inst.kw_defaults:
@@ -1929,6 +1996,7 @@ class FasmgPythonBackend:
                 out.append(f"    mov {a0}, rax")
                 out.append(f"    lea {a1}, [{mod_lbl}]")
                 out.append(f"    lea {a2}, [_pyfasm_fdesc_{inst.func_name}]")
+                out.append(f"    xor {a3_32}, {a3_32}")
                 out.append("    call _pyfasm_wrap_func_obj")
                 out.append("    test rax, rax")
                 out.append(f"    jz {err_target}")
@@ -2025,17 +2093,25 @@ class FasmgPythonBackend:
         out.append(f"    mov {a1}, qword [rbp - 16]")
         out.append(f"    xor {a2_32}, {a2_32}")
         out.append("    call qword [pyapi_PyCFunction_NewEx]")
-        out.append("    mov qword [rbp - 8], rax")
-        out.append(f"    mov {a0}, qword [rbp - 16]")
-        out.append("    call qword [pyapi_Py_DecRef]")
-        out.append("    mov rax, qword [rbp - 8]")
-        out.append("    test rax, rax")
-        out.append(f"    jz {err_target}")
         if wrap_user:
+            out.append("    test rax, rax")
+            out.append(f"    jz {cleanup_lbl}")
             out.append(f"    mov {a0}, rax")
             out.append(f"    lea {a1}, [{mod_lbl}]")
             out.append(f"    lea {a2}, [_pyfasm_fdesc_{inst.func_name}]")
+            out.append(f"    mov {a3}, qword [rbp - 16]")
             out.append("    call _pyfasm_wrap_func_obj")
+            out.append("    mov qword [rbp - 8], rax")
+            out.append(f"    mov {a0}, qword [rbp - 16]")
+            out.append("    call qword [pyapi_Py_DecRef]")
+            out.append("    mov rax, qword [rbp - 8]")
+            out.append("    test rax, rax")
+            out.append(f"    jz {err_target}")
+        else:
+            out.append("    mov qword [rbp - 8], rax")
+            out.append(f"    mov {a0}, qword [rbp - 16]")
+            out.append("    call qword [pyapi_Py_DecRef]")
+            out.append("    mov rax, qword [rbp - 8]")
             out.append("    test rax, rax")
             out.append(f"    jz {err_target}")
         self._emit_assign_pyobj(out, inst.dst, "rax")
@@ -2730,16 +2806,18 @@ class FasmgPythonBackend:
             f"    mov rbx, {a0}",
             f"    mov r12, {a1}",
             f"    mov r13, {a2}",
+            f"    mov qword [rbp - 72], {a3}",
             "    xor eax, eax",
             "    mov qword [rbp - 48], rax",
             "    mov qword [rbp - 56], rax",
             "    mov qword [rbp - 64], rax",
+            "    mov qword [rbp - 80], rax",
             "    mov r14, qword [pyfasm_wrap_builder_obj]",
             "    test r14, r14",
             "    jz .wf_raw",
             "    test r13, r13",
             "    jz .wf_raw",
-            f"    mov {a0}, 9",
+            f"    mov {a0}, 10",
             "    call qword [pyapi_PyTuple_New]",
             "    test rax, rax",
             "    jz .wf_err",
@@ -2857,6 +2935,19 @@ class FasmgPythonBackend:
             f"    mov {a1}, 8",
             f"    mov {a2}, rax",
             "    call qword [pyapi_PyTuple_SetItem]",
+            "    mov rax, qword [rbp - 72]",
+            "    test rax, rax",
+            "    jnz .wf_env_set",
+            "    mov rax, qword [pyapi__Py_NoneStruct]",
+            ".wf_env_set:",
+            "    mov qword [rbp - 80], rax",
+            f"    mov {a0}, rax",
+            "    call qword [pyapi_Py_IncRef]",
+            f"    mov {a0}, qword [rbp - 48]",
+            f"    mov {a1}, 9",
+            f"    mov {a2}, qword [rbp - 80]",
+            "    call qword [pyapi_PyTuple_SetItem]",
+            "    mov qword [rbp - 80], 0",
             f"    mov {a0}, qword [pyfasm_wrap_builder_obj]",
             f"    mov {a1}, qword [rbp - 48]",
             f"    xor {a2_32}, {a2_32}",
@@ -3467,6 +3558,52 @@ class FasmgPythonBackend:
             "    pop rbx",
             "    ret",
             ".gg_found:",
+            "    mov r12, rax",
+            f"    mov {a0}, rax",
+            "    call qword [pyapi_Py_IncRef]",
+            "    mov rax, r12",
+            *opt_add(sub2),
+            "    pop r12",
+            "    pop rbx",
+            "    ret",
+            "",
+            "_pyfasm_get_global_cached:",
+            f"    ; a0 = mod_obj, a1 = key_pyobj, a2 = name_cstr",
+            "    push rbx",
+            "    push r12",
+            *opt_sub(sub2),
+            f"    mov rbx, {a1}",
+            f"    mov r12, {a2}",
+            f"    test {a0}, {a0}",
+            "    jz .ggc_builtins",
+            "    call qword [pyapi_PyModule_GetDict]",
+            "    test rax, rax",
+            "    jz .ggc_builtins",
+            f"    mov {a0}, rax",
+            f"    mov {a1}, rbx",
+            "    call qword [pyapi_PyDict_GetItem]",
+            "    test rax, rax",
+            "    jnz .ggc_found",
+            ".ggc_builtins:",
+            "    call qword [pyapi_PyEval_GetBuiltins]",
+            "    test rax, rax",
+            "    jz .ggc_notfound",
+            f"    mov {a0}, rax",
+            f"    mov {a1}, rbx",
+            "    call qword [pyapi_PyDict_GetItem]",
+            "    test rax, rax",
+            "    jnz .ggc_found",
+            ".ggc_notfound:",
+            f"    mov {a0}, qword [pyapi_PyExc_NameError]",
+            f"    mov {a0}, qword [{a0}]",
+            f"    mov {a1}, r12",
+            "    call qword [pyapi_PyErr_SetString]",
+            "    xor eax, eax",
+            *opt_add(sub2),
+            "    pop r12",
+            "    pop rbx",
+            "    ret",
+            ".ggc_found:",
             "    mov r12, rax",
             f"    mov {a0}, rax",
             "    call qword [pyapi_Py_IncRef]",
@@ -4687,7 +4824,7 @@ class FasmgPythonBackend:
         c_wrap_src = self._cstr(
             "import sys as _s, types as _t, keyword as _k\n"
             "_C = {}\n"
-            "def _wrap(cf, mn, pn, po_n, pt_n, ko_n, fl, ps, dc):\n"
+            "def _wrap(cf, mn, pn, po_n, pt_n, ko_n, fl, ps, dc, env=None):\n"
             "    u = ps[1:] if (fl & 1) else ps\n"
             "    if not all(isinstance(x, str) and x.isidentifier() and not _k.iskeyword(x) for x in u):\n"
             "        return cf\n"
@@ -4739,7 +4876,7 @@ class FasmgPythonBackend:
             "            g['__builtins__'] = __builtins__\n"
             "    else:\n"
             "        g = {'__builtins__': __builtins__}\n"
-            "    slf = getattr(cf, '__self__', None)\n"
+            "    slf = env if (isinstance(env, tuple) and len(env) == 3) else getattr(cf, '__self__', None)\n"
             "    pd = slf[1] if (isinstance(slf, tuple) and len(slf) == 3) else None\n"
             "    kd = slf[2] if (isinstance(slf, tuple) and len(slf) == 3) else None\n"
             "    fn = _t.FunctionType(co, g, pn, pd, raw.__closure__)\n"
@@ -5971,19 +6108,35 @@ class FasmgPythonBackend:
             f"    xor {a0_32}, {a0_32}",
             "    call qword [pyapi_Py_InitializeEx]",
             ".boot_consts:",
-            "    ; Materialize interned/cached str & bytes literals once before program entry",
+            "    ; Materialize interned/cached str, bytes, and boxed scalar constants once before program entry",
             "    lea r12, [pyfasm_const_init_table]",
             ".init_consts_loop:",
-            f"    mov {a0}, qword [r12]",
-            f"    test {a0}, {a0}",
+            "    cmp qword [r12 + 16], 0",
             "    jz .init_consts_done",
+            f"    mov {a0}, qword [r12]",
             f"    mov {a1}, qword [r12 + 8]",
             f"    cmp {a1}, -1",
             "    je .init_const_str",
+            f"    cmp {a1}, -2",
+            "    je .init_const_int",
+            f"    cmp {a1}, -3",
+            "    je .init_const_bool",
+            f"    cmp {a1}, -4",
+            "    je .init_const_float",
             "    call qword [pyapi_PyBytes_FromStringAndSize]",
             "    jmp .init_const_store",
             ".init_const_str:",
             "    call qword [pyapi_PyUnicode_FromString]",
+            "    jmp .init_const_store",
+            ".init_const_int:",
+            "    call qword [pyapi_PyLong_FromLongLong]",
+            "    jmp .init_const_store",
+            ".init_const_bool:",
+            "    call qword [pyapi_PyBool_FromLong]",
+            "    jmp .init_const_store",
+            ".init_const_float:",
+            f"    movsd xmm0, qword [{a0}]",
+            "    call qword [pyapi_PyFloat_FromDouble]",
             ".init_const_store:",
             "    test rax, rax",
             "    jz .fatal_exit",
@@ -6202,6 +6355,13 @@ class FasmgPythonBackend:
             ro.append(f"    dq {cstr_lbl}, -1, {cache_slot}")
         for bytes_lbl, (blen, cache_slot) in self._pybytes_obj_map.items():
             ro.append(f"    dq {bytes_lbl}, {blen}, {cache_slot}")
+        for ival, cache_slot in self._pyint_obj_map.items():
+            ro.append(f"    dq {ival}, -2, {cache_slot}")
+        for bval, cache_slot in self._pybool_obj_map.items():
+            ro.append(f"    dq {1 if bval else 0}, -3, {cache_slot}")
+        for bits, cache_slot in self._pyfloat_obj_map.items():
+            f64_lbl = self._f64_pool[bits]
+            ro.append(f"    dq {f64_lbl}, -4, {cache_slot}")
         ro.append("    dq 0, 0, 0")
         ro.extend(pool_lines)
 
@@ -6221,6 +6381,12 @@ class FasmgPythonBackend:
         for cache_slot in self._pystr_obj_map.values():
             rw.append(f"{cache_slot} dq 0")
         for _, cache_slot in self._pybytes_obj_map.values():
+            rw.append(f"{cache_slot} dq 0")
+        for cache_slot in self._pyint_obj_map.values():
+            rw.append(f"{cache_slot} dq 0")
+        for cache_slot in self._pybool_obj_map.values():
+            rw.append(f"{cache_slot} dq 0")
+        for cache_slot in self._pyfloat_obj_map.values():
             rw.append(f"{cache_slot} dq 0")
         for slot in info["mod_slots"]:
             rw.append(f"{slot} dq 0")

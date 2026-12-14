@@ -8,6 +8,7 @@ from pyfasm.bundler import ProjectBundler
 from pyfasm.diagnostics import CompilerDiagnostic, DiagnosticReport, PyFasmCompileError
 from pyfasm.fasm_exporter import FasmExporter
 from pyfasm.optimizer import PeepholeOptimizer, optimize_fasm_code
+from pyfasm.verifier import CheckItem, VerificationReport, audit_assembly_invariants, audit_binary_structure, verify_compiler_selfcheck, verify_target
 from pyfasm.cli import main
 
 __all__ = [
@@ -20,5 +21,11 @@ __all__ = [
     "FasmExporter",
     "PeepholeOptimizer",
     "optimize_fasm_code",
+    "CheckItem",
+    "VerificationReport",
+    "audit_assembly_invariants",
+    "audit_binary_structure",
+    "verify_compiler_selfcheck",
+    "verify_target",
     "main",
 ]

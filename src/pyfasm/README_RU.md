@@ -117,9 +117,10 @@ pyfasm64 compile fast_math.py --profile pure-fasmg --target linux -o fast_math.e
 
 ### Дополнительные команды
 
+* **`pyfasm64 verify [source] [-p PKG] [--self-check] [--python PY] [--profile ...] [--target ...] [--no-run] [--json]`**: Встроенный детектор багов компилятора и сторонних библиотек (аудит volatile-регистров x64/ARM64, структуры PE/ELF/Mach-O, эквивалентности оптимизатора IR и дифференциальная проверка проектов/пакетов в изолированной среде).
 * **`pyfasm64 check <source> [--profile ...] [--target ...] [--strict]`**: Проверка синтаксиса (`E1001`), платформы (`E1003`) и понижения в IR (`E2001–E3001`) без сборки.
 * **`pyfasm64 emit-asm <source> [--profile ...] [--target ...] [--callback-policy ...] [-o out.asm]`**: Вывод ассемблера (`fasmg` / FASM 1.73 / AArch64 `.s`) для любого профиля.
-* **`pyfasm64 bundle <папка_проекта> -o App.exe [--include-venv] [--dir-mode]`**: Упаковка окружения за нативным FASM-лаунчером.
+* **`pyfasm64 bundle <папка_проекта> -o App.exe [--include-runtime] [--include-venv] [--dir-mode]`**: Упаковка CPython/Conda-окружения за нативным FASM-лаунчером с атомарной защищённой onefile-распаковкой.
 * **`pyfasm64 clean [path] [--all | --apps | --dry-run]`**: Очистка временных сборок и кэша `%LOCALAPPDATA%\pyfasm` / `obj_cache`.
 * **`pyfasm64 docs [--ru] [--open]`**: Открыть документацию в терминале или браузере.
 
@@ -156,7 +157,7 @@ pyfasm64 compile fast_math.py --profile pure-fasmg --target linux -o fast_math.e
 
 ## Тестирование и границы поддержки ОС
 
-* **Верификация на Windows x64:** **`1008 passed, 5 skipped`** (`uv run pytest`: 1 macOS-тест на Windows + 4 теста локальных отсутствующих демо-файлов), включая дифференциальный корпус, SEH `.pdata`/`.xdata`, кэш шардов, 50k тест памяти и 8-поточную нагрузку.
+* **Верификация на Windows x64:** **`1019 passed, 5 skipped`** (`uv run pytest`: 1 macOS-тест на Windows + 4 теста локальных отсутствующих демо-файлов), включая дифференциальный корпус, SEH `.pdata`/`.xdata`, кэш шардов, 50k тест памяти, 8-поточную нагрузку и встроенный аудит `pyfasm verify`.
 * **Linux, Intel macOS и Apple Silicon:** генерация форматов (`ELF64 x64/ARM64`, `Mach-O64`, 16 КБ `macos-arm64` с SHA-256 `LC_CODE_SIGNATURE`, `macos-universal`, `.app`, `DWARF-4`) проверена структурно; живой запуск на раннерах `ubuntu-latest`, `macos-15` (ARM64) и `macos-15-intel` выполняется в [`.github/workflows/ci-cross-os.yml`](https://github.com/eminsk/pyfasm/blob/main/.github/workflows/ci-cross-os.yml). См. [Матрицу совместимости](https://github.com/eminsk/pyfasm/blob/main/docs/COMPATIBILITY_MATRIX.md).
 
 ---
