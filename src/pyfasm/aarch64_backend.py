@@ -3970,7 +3970,7 @@ def create_macos_app_bundle(
         icon_entry = f"    <key>CFBundleIconFile</key>\n    <string>{icon_path.name}</string>\n"
 
     if runtime_src_dir is not None and runtime_src_dir.is_dir():
-        rt_dst = macos_dir / "_runtime"
+        rt_dst = res_dir / "_runtime"
         if rt_dst.exists():
             shutil.rmtree(rt_dst)
         shutil.copytree(runtime_src_dir, rt_dst)

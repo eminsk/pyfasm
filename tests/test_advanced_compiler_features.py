@@ -338,6 +338,8 @@ def test_aarch64_elf_macho_universal_and_app_bundle(tmp_path: Path):
     assert res_app.success, res_app.log
     assert Path(res_app.output_path).name == "OutApp.app"
     assert (Path(res_app.output_path) / "Contents" / "Info.plist").is_file()
+    assert (Path(res_app.output_path) / "Contents" / "MacOS" / "OutApp").is_file()
+    assert not (Path(res_app.output_path) / "Contents" / "MacOS" / "_runtime").exists()
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="PE64 pure-fasmg execution runs on Windows x64")

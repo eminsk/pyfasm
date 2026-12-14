@@ -196,8 +196,19 @@ class ProjectCompiler:
         if sys.platform == "darwin" and os_family == "macos":
             codesign = shutil.which("codesign")
             if codesign and exe_path.is_dir() and exe_path.suffix.lower() == ".app":
+                rt_res = exe_path / "Contents" / "Resources" / "_runtime"
+                if rt_res.is_dir():
+                    for bin_item in sorted(rt_res.rglob("*")):
+                        if bin_item.is_file() and (
+                            ".dylib" in bin_item.name or bin_item.suffix in (".so", ".dylib")
+                        ):
+                            subprocess.run(
+                                [codesign, "--force", "--sign", "-", str(bin_item)],
+                                capture_output=True,
+                                text=True,
+                            )
                 proc = subprocess.run(
-                    [codesign, "--force", "--deep", "--sign", "-", str(exe_path)],
+                    [codesign, "--force", "--sign", "-", str(exe_path)],
                     capture_output=True,
                     text=True,
                 )
@@ -386,15 +397,16 @@ class ProjectCompiler:
             out_exe.parent.mkdir(parents=True, exist_ok=True)
             arm_target = "linux-arm64" if norm_target == "linux-arm64" else "macos-arm64"
             arm_backend = AArch64Backend(target=arm_target)
+            rt_rel_dir = "../Resources/_runtime" if is_app_bundle else "_runtime"
             if arm_target == "linux-arm64":
-                bin_bytes, asm_text = arm_backend.generate_linux_arm64_elf(prog, python_lib=python_lib, runtime_rel_dir="_runtime")
+                bin_bytes, asm_text = arm_backend.generate_linux_arm64_elf(prog, python_lib=python_lib, runtime_rel_dir=rt_rel_dir)
                 log_parts = [f"Compiled AArch64 ELF64 binary ({len(bin_bytes)} bytes)"]
             else:
-                arm_bytes, asm_text = arm_backend.generate_macos_arm64_macho(prog, python_lib=python_lib, runtime_rel_dir="_runtime")
+                arm_bytes, asm_text = arm_backend.generate_macos_arm64_macho(prog, python_lib=python_lib, runtime_rel_dir=rt_rel_dir)
                 if norm_target == "macos-universal":
                     x64_backend = FasmgPythonBackend(target="macos")
                     x64_asm = x64_backend.generate_program_exe(
-                        prog, python_lib=python_lib, target="macos", extra_sys_paths=extra_paths, gui=gui, runtime_rel_dir="_runtime"
+                        prog, python_lib=python_lib, target="macos", extra_sys_paths=extra_paths, gui=gui, runtime_rel_dir=rt_rel_dir
                     )
                     with tempfile.TemporaryDirectory(prefix="pyfasm_univ_") as utmp:
                         x64_bin = Path(utmp) / "x64.macho"
@@ -446,7 +458,7 @@ class ProjectCompiler:
                     dll_count=len(plan.dlls),
                     asm_path=asm_path_out,
                     source_map_path=src_map_out,
-                    runtime_dir=str(out_exe / "Contents" / "MacOS" / "_runtime"),
+                    runtime_dir=str(out_exe / "Contents" / "Resources" / "_runtime"),
                 )
 
             out_exe.write_bytes(bin_bytes)
