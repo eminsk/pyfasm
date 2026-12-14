@@ -1,7 +1,7 @@
 """
 PyFASM: Dual-ABI Python-to-FASM native AOT compiler & project bundler.
 """
-__version__ = "2.7.0"
+__version__ = "2.7.1"
 
 from pyfasm.compiler import PyFasmCompiler
 from pyfasm.bundler import ProjectBundler

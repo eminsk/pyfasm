@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pyfasm64"
-version = "2.7.0"
+version = "2.7.1"
 description = "Dual-ABI Python-to-FASM native AOT compiler and project bundler (compiled-python, pure-fasmg, pure) for Windows, Linux, and macOS"
 readme = "README.md"
 license = "MIT"

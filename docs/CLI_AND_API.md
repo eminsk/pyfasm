@@ -8,7 +8,7 @@ Both `pyfasm64` and `pyfasm` (or `python -m pyfasm64` / `python -m pyfasm`) invo
 
 ### Global Flags
 
-* `-V`, `--version`: Prints compiler and host Python version (e.g. `pyfasm64 2.7.0 (Host Python: 3.15.2)`).
+* `-V`, `--version`: Prints compiler and host Python version (e.g. `pyfasm64 2.7.1 (CPython 3.15.2 (Windows AMD64))`).
 
 ### `compile` — Compile Python file or project directory to a native binary
 
@@ -19,7 +19,7 @@ pyfasm64 compile <source> [OPTIONS]
 | Option | Default | Description |
 | :--- | :--- | :--- |
 | `source` | required | Path to a `.py` file or project directory |
-| `--profile` | `pure` | `compiled-python` (Dual-ABI IR + CPython/PyPy C-ABI), `pure-fasmg` (zero-runtime IR + traps), or `pure` (legacy FASM 1.73 subset) |
+| `--profile` | `compiled-python` | `compiled-python` (Dual-ABI IR + CPython/PyPy C-ABI), `pure-fasmg` (zero-runtime IR + traps), or `pure` (legacy FASM 1.73 subset; auto-selected for `--target dll`/`myos`, `--export-fasm`, `--callback-policy report`, `-O`) |
 | `-o`, `--output` | `<stem>.<ext>` | Output binary path (`.exe`, `.dll`, `.elf`, `.macho`, `.bin`) |
 | `--target` | `win64` | Target platform: `win64`, `dll`, `linux`, `linux-arm64`, `macos`, `macos-arm64`, `macos-universal`, `apple`, `myos` |
 | `--onefile` | `False` | Package `--profile compiled-python` output as a single self-extracting executable |
@@ -42,7 +42,7 @@ pyfasm64 compile <source> [OPTIONS]
 ### `check` — Validate compatibility and diagnostics without assembling
 
 ```bash
-pyfasm64 check <source> [--profile pure|pure-fasmg|compiled-python] [--target win64] [--gui] [--strict]
+pyfasm64 check <source> [--profile compiled-python|pure-fasmg|pure] [--target win64] [--gui] [--strict]
 ```
 
 Validates syntax (`E1001`), target support (`E1003`), and frontend/IR lowering (`E2001`–`E3001`) consistently across all three compilation profiles without assembling.
@@ -54,6 +54,14 @@ pyfasm64 emit-asm <source> [-o out.asm] [--profile ...] [--target ...] [--callba
 ```
 
 Emits FASM 1.73 assembly (`--profile pure`), standalone `fasmg` assembly (`--profile pure-fasmg`), or `fasmg` / AArch64 `.s` listings (`--profile compiled-python`).
+
+### `verify` — Audit compiler ABI invariants and differentially verify projects or installed packages
+
+```bash
+pyfasm64 verify [source] [-p PACKAGE] [--self-check] [--python PATH] [--profile compiled-python|pure-fasmg|pure] [--target ...] [--no-run] [--no-stdlib] [--expr EXPR] [--json]
+```
+
+Runs compiler ABI checks (`x64`/`arm64` scratch invariants, optimizer equivalence, PE/ELF/Mach-O headers) or isolated differential comparisons for projects and installed packages, printing `[PyFASM Verify]` / `[Bug Info]` version metadata (`Compiler`, `Library`, `Python`). Use `--no-run` for interactive GUI event-loop apps.
 
 ### `bundle` — Bundle a full Python project with a native FASM launcher
 

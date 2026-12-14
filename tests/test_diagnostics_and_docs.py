@@ -207,7 +207,7 @@ def test_cli_check_and_compile_strict(tmp_path: Path):
     warn_src = tmp_path / "with_warn.py"
     warn_src.write_text("def main() -> int:\n    return absent_helper(1)\n", encoding="utf-8")
     res_warn = subprocess.run(
-        [sys.executable, "-m", "pyfasm64", "check", str(warn_src)],
+        [sys.executable, "-m", "pyfasm64", "check", str(warn_src), "--profile", "pure"],
         capture_output=True,
         text=True,
         timeout=15,
@@ -216,7 +216,7 @@ def test_cli_check_and_compile_strict(tmp_path: Path):
     assert "error[E3001]" in res_warn.stderr
 
     res_strict = subprocess.run(
-        [sys.executable, "-m", "pyfasm64", "check", str(warn_src), "--strict"],
+        [sys.executable, "-m", "pyfasm64", "check", str(warn_src), "--profile", "pure", "--strict"],
         capture_output=True,
         text=True,
         timeout=15,

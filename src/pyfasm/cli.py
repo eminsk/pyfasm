@@ -194,6 +194,22 @@ def format_markdown_for_terminal(text: str, is_tty: bool = False) -> str:
     return "\n".join(out)
 
 
+def _resolve_cli_profile(args: argparse.Namespace) -> str:
+    """Resolve the active CLI profile (defaults to compiled-python; auto-selects pure for legacy-only flags)."""
+    explicit = getattr(args, "profile", None)
+    if explicit is not None:
+        return explicit
+    target = (getattr(args, "target", None) or "win64").lower()
+    if (
+        target in ("dll", "myos")
+        or getattr(args, "export_fasm", None) is not None
+        or getattr(args, "callback_policy", "terminal") == "report"
+        or getattr(args, "optimize", False)
+    ):
+        return "pure"
+    return "compiled-python"
+
+
 def main() -> int:
     invoked = Path(sys.argv[0]).stem.lower() if sys.argv else "pyfasm64"
     prog_name = "pyfasm" if invoked == "pyfasm" else "pyfasm64"
@@ -214,7 +230,7 @@ def main() -> int:
     p_compile.add_argument("source", help="Path to input Python source file (.py) or project directory")
     p_compile.add_argument("--python-version", "--py-ver", default=None, help="Target Python language version (default: auto-detected host version, e.g. 3.14, 3.15)")
     p_compile.add_argument("-o", "--output", help="Path to output binary (.exe, .dll, .elf, .macho, or .bin)")
-    p_compile.add_argument("--target", default="win64", help="Target OS platform (win64, dll, linux, macos, apple, myos)")
+    p_compile.add_argument("--target", default="win64", help="Target OS platform (win64, dll, linux, linux-arm64, macos, macos-arm64, macos-universal, apple, myos)")
     p_compile.add_argument("--gui", "--windowed", "-w", action="store_true", help="Compile as a Win32 GUI windowed subsystem executable (suppress console window)")
     p_compile.add_argument("--console", "-c", action="store_true", help="Compile with console subsystem (standard I/O enabled)")
     p_compile.add_argument("--optimize", "-O", action="store_true", help="Enable assembly peephole optimizations")
@@ -227,8 +243,8 @@ def main() -> int:
     p_compile.add_argument(
         "--profile",
         choices=["pure", "pure-fasmg", "compiled-python"],
-        default="pure",
-        help="Compilation profile: 'pure' (legacy x64 subset), 'pure-fasmg' (zero-runtime fasmg IR + bounded arena/overflow checks), or 'compiled-python' (full CPython C-ABI)",
+        default=None,
+        help="Compilation profile: 'compiled-python' (default: full Python C-ABI), 'pure-fasmg' (zero-runtime fasmg IR + traps), or 'pure' (legacy x64 subset; auto-selected for --target dll/myos)",
     )
     p_compile.add_argument("--onefile", action="store_true", help="Package compiled-python output as a single self-extracting executable")
     p_compile.add_argument("--python", dest="python_executable", default=None, help="Target Python interpreter for --profile compiled-python")
@@ -253,8 +269,8 @@ def main() -> int:
     p_check.add_argument(
         "--profile",
         choices=["pure", "pure-fasmg", "compiled-python"],
-        default="pure",
-        help="Compilation profile to validate (default: pure)",
+        default=None,
+        help="Compilation profile to validate (default: compiled-python)",
     )
 
     # Subcommand: emit-asm
@@ -271,8 +287,8 @@ def main() -> int:
     p_asm.add_argument(
         "--profile",
         choices=["pure", "pure-fasmg", "compiled-python"],
-        default="pure",
-        help="Compilation profile for assembly generation (default: pure)",
+        default=None,
+        help="Compilation profile for assembly generation (default: compiled-python)",
     )
     p_asm.add_argument(
         "--callback-policy",
@@ -332,7 +348,7 @@ def main() -> int:
         default="compiled-python",
         help="Compilation profile to verify (default: compiled-python)",
     )
-    p_verify.add_argument("--no-run", action="store_true", help="Skip isolated differential binary execution")
+    p_verify.add_argument("--no-run", action="store_true", help="Skip isolated differential binary execution (recommended for interactive GUI/event-loop apps)")
     p_verify.add_argument("--no-stdlib", action="store_true", help="Skip staging stdlib when verifying compiled-python target")
     p_verify.add_argument("--expr", default=None, help="Optional Python expression evaluated on imported `mod` during --package probe")
     p_verify.add_argument("--json", action="store_true", help="Print verification report as JSON")
@@ -512,6 +528,7 @@ def _dispatch_cli(args: argparse.Namespace, prog_name: str) -> int:
         return 0
 
     gui_opt = True if getattr(args, "gui", False) else (False if getattr(args, "console", False) else None)
+    selected_profile = _resolve_cli_profile(args)
 
     if args.command == "check":
         ok, report = compiler.check_file(
@@ -519,7 +536,7 @@ def _dispatch_cli(args: argparse.Namespace, prog_name: str) -> int:
             target=args.target,
             strict=args.strict,
             gui=gui_opt,
-            profile=args.profile,
+            profile=selected_profile,
         )
         if report.items:
             print(report.format_all(), file=sys.stderr)
@@ -539,7 +556,7 @@ def _dispatch_cli(args: argparse.Namespace, prog_name: str) -> int:
             icon_path=args.icon,
             strict=args.strict,
             gui=gui_opt,
-            profile=args.profile,
+            profile=selected_profile,
             onefile=args.onefile,
             python_executable=args.python_executable,
             include_stdlib=not args.no_stdlib,
@@ -579,7 +596,7 @@ def _dispatch_cli(args: argparse.Namespace, prog_name: str) -> int:
             icon_path=args.icon,
             strict=args.strict,
             gui=gui_opt,
-            profile=args.profile,
+            profile=selected_profile,
             callback_policy=getattr(args, "callback_policy", "terminal"),
         )
         if report.items:

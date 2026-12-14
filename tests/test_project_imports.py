@@ -20,8 +20,12 @@ else:
 
 
 def cli(*args):
+    cmd_args = [sys.executable, "-m", "pyfasm", *args]
+    if "--profile" not in args:
+        cmd_args.extend(["--profile", "pure"])
+    cmd_args.extend(["--target", TARGET])
     return subprocess.run(
-        [sys.executable, "-m", "pyfasm", *args, "--target", TARGET],
+        cmd_args,
         check=False,
         capture_output=True,
         text=True,

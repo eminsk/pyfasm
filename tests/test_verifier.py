@@ -259,6 +259,48 @@ def test_bug_reports_include_compiler_library_and_python_versions(tmp_path: Path
     assert "Python=" in captured_err
 
 
+def test_verifier_ignores_compiled_marker_and_cli_defaults_to_compiled_python(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+    from pyfasm.verifier import _build_package_probe_script
+
+    probe = _build_package_probe_script("demo_pkg", extra_expr="mod.greet()")
+    assert "'__compiled__'" in probe
+
+    pkg_dir = tmp_path / "demo_ok_pkg"
+    pkg_dir.mkdir()
+    (pkg_dir / "__init__.py").write_text(
+        '__version__ = "1.2.3"\ndef greet():\n    return 42\n',
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    ok_pkg_rep = verify_target("demo_ok_pkg", is_package=True, include_stdlib=False, probe_expr="mod.greet()")
+    assert ok_pkg_rep.passed, ok_pkg_rep.format_text()
+
+    # Interactive/long-running script timeouts yield a clean skip instead of crashing
+    slow_py = tmp_path / "gui_loop.py"
+    slow_py.write_text("import time\ntime.sleep(0.5)\n", encoding="utf-8")
+
+    orig_run = subprocess.run
+
+    def _timeout_on_script(cmd, *args, **kwargs):
+        if len(cmd) >= 2 and str(slow_py) in str(cmd[1]):
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=60)
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr("pyfasm.verifier.subprocess.run", _timeout_on_script)
+    gui_rep = verify_target(str(slow_py), include_stdlib=False)
+    assert gui_rep.passed, gui_rep.format_text()
+    assert any(it.name == "differential_exec" and it.status == "skip" for it in gui_rep.items)
+
+    # CLI defaults to compiled-python while preserving auto-pure for legacy-only flags
+    assert cli._resolve_cli_profile(SimpleNamespace(profile=None, target="win64", export_fasm=None, callback_policy="terminal", optimize=False)) == "compiled-python"
+    assert cli._resolve_cli_profile(SimpleNamespace(profile=None, target="dll", export_fasm=None, callback_policy="terminal", optimize=False)) == "pure"
+    assert cli._resolve_cli_profile(SimpleNamespace(profile=None, target="win64", export_fasm="FASM", callback_policy="terminal", optimize=False)) == "pure"
+    assert cli._resolve_cli_profile(SimpleNamespace(profile=None, target="win64", export_fasm=None, callback_policy="report", optimize=False)) == "pure"
+    assert cli._resolve_cli_profile(SimpleNamespace(profile="pure-fasmg", target="win64", export_fasm=None, callback_policy="terminal", optimize=False)) == "pure-fasmg"
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows concurrent onefile atomic cache test")
 def test_onefile_concurrent_cold_launch_atomic_cache(tmp_path: Path):
     from pyfasm.bundler import ProjectBundler

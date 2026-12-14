@@ -1719,8 +1719,8 @@ class AstAnalyzer:
                         end_col_offset=end_col,
                         source_line=_line_at(ln),
                         hint=(
-                            "Use `pyfasm64 bundle` to package apps with external/C-extension dependencies, "
-                            "or compile pure compute hotspots as `--target dll`."
+                            "Compile with `--profile compiled-python` for full external/C-extension support, "
+                            "or use `pyfasm64 bundle` / `--target dll`."
                         ),
                     )
                 )
@@ -1803,8 +1803,8 @@ class AstAnalyzer:
                                 end_col_offset=i_end,
                                 source_line=_line_at(i_ln),
                                 hint=(
-                                    "Use distinct aliases for the imported symbols, or bundle "
-                                    "with `--include-runtime` for dynamic Python import semantics."
+                                    "Use `--profile compiled-python`, distinct aliases for the imported symbols, "
+                                    "or bundle with `--include-runtime` for dynamic Python import semantics."
                                 ),
                             )
                         )

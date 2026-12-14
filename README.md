@@ -53,18 +53,18 @@ pip install pyfasm64
 
 Wheels bundle all FASM 1.73 / FASM 2 (`fasmg`) compilers and includes (`FASM.EXE`, `fasmg.exe`, `fasm.x64`, `fasmg.x64`, `fasm.darwin`, `include/fasmg/`).
 
-### 2. Compile Full Python Projects & Libraries (`--profile compiled-python`)
+### 2. Compile Full Python Projects & Libraries (Default `--profile compiled-python`)
 
 ```bash
 # Validate syntax, target, and IR lowering strictly without assembling
-pyfasm64 check ./my_app --profile compiled-python --strict
+pyfasm64 check ./my_app --strict
 
 # Compile project + pure-Python packages + .pyd/.so extensions into native binary + _runtime
-pyfasm64 compile ./my_app --profile compiled-python -o dist/my_app.exe
+pyfasm64 compile ./my_app -o dist/my_app.exe
 
 # Package into a single self-extracting executable or macOS Apple Silicon .app bundle
-pyfasm64 compile ./my_app --profile compiled-python --onefile -o dist/my_app.exe
-pyfasm64 compile ./my_app --profile compiled-python --target macos-arm64 --app-bundle --gui -o dist/MyApp
+pyfasm64 compile ./my_app --onefile -o dist/my_app.exe
+pyfasm64 compile ./my_app --target macos-arm64 --app-bundle --gui -o dist/MyApp
 ```
 
 ### 3. Zero-Runtime Standalone Executables (`--profile pure-fasmg`)
@@ -100,7 +100,7 @@ pyfasm64 compile fast_math.py --profile pure-fasmg --target linux -o fast_math.e
 | Option | Default | Description |
 | :--- | :--- | :--- |
 | `<source>` | *required* | Path to `.py` entry file or project directory |
-| `--profile` | `pure` | `compiled-python` (Full Python Dual-ABI IR), `pure-fasmg` (zero-runtime checked IR), or `pure` (legacy FASM 1.73) |
+| `--profile` | `compiled-python` | `compiled-python` (Full Python Dual-ABI IR), `pure-fasmg` (zero-runtime checked IR), or `pure` (legacy FASM 1.73; auto-selected for `--target dll`/`myos`, `--export-fasm`, `--callback-policy=report`, `-O`) |
 | `-o`, `--output` | `<stem>.<ext>` | Output binary path (`.exe`, `.dll`, `.elf`, `.macho`, `.bin`) |
 | `--target` | `win64` | `win64`, `dll`, `linux`, `linux-arm64`, `macos`, `macos-arm64`, `macos-universal`, `apple`, `myos` |
 | `--onefile` | `False` | Single self-extracting executable in `--profile compiled-python` |
@@ -158,7 +158,7 @@ pyfasm64 compile fast_math.py --profile pure-fasmg --target linux -o fast_math.e
 ## Verification & Platform Matrix
 
 * **Windows x64 Host Verification:** **`1020 passed, 5 skipped`** via `uv run pytest` (1 macOS Mach-O skip on Windows host + 4 local missing demo fixture files in `test_ui_analyzer.py`), covering all IR optimizer passes, PE64 `.pdata`/`.xdata` unwind tables, incremental shard cache, 50k iteration refcount/RSS checks, 8-thread concurrency, callback policies, compiler ABI self-checks, and differential CPython/PyPy/No-GIL parity.
-* **Linux, Intel macOS & Apple Silicon:** Structural binary generation (`ELF64 x64/ARM64`, `Mach-O64`, 16 KB-aligned `macos-arm64` + SHA-256 `LC_CODE_SIGNATURE`, `macos-universal`, `.app`, `DWARF-4`) is verified locally; native runner execution on `ubuntu-latest`, `macos-15` (ARM64), and `macos-15-intel` is configured in [`.github/workflows/ci-cross-os.yml`](https://github.com/eminsk/pyfasm/blob/main/.github/workflows/ci-cross-os.yml). See [Compatibility Matrix](https://github.com/eminsk/pyfasm/blob/main/docs/COMPATIBILITY_MATRIX.md) for the exact per-operation contract.
+* **Linux, Intel macOS & Apple Silicon:** Structural binary generation (`ELF64 x64/ARM64`, `Mach-O64`, 16 KB-aligned `macos-arm64` + SHA-256 `LC_CODE_SIGNATURE`, `macos-universal`, `.app`, `DWARF-4`) and native runner execution on `ubuntu-latest` (`Python 3.12`, `No-GIL 3.13t`, `PyPy 3.10`), `macos-15-intel` (`fasmg.darwin` + `Python 3.12`), and `macos-15` Apple Silicon (`Python 3.12`, `No-GIL 3.13t`, `.app`, `codesign --verify --strict`) are verified in [`.github/workflows/ci-cross-os.yml`](https://github.com/eminsk/pyfasm/blob/main/.github/workflows/ci-cross-os.yml). See [Compatibility Matrix](https://github.com/eminsk/pyfasm/blob/main/docs/COMPATIBILITY_MATRIX.md) for remaining boundaries (`linux-arm64` physical runner, macOS notarization, Universal FAT host-slice execution).
 
 ---
 

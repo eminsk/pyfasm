@@ -100,7 +100,7 @@ target-OS smoke должны быть заново записаны для ко�
 - [x] G0.3 Разделить обязательную release-матрицу и экспериментальные
   CPython/PyPy/free-threaded комбинации. Версию host Python отделить от target
   language semantics.
-- [~] G0.4 Добавить общий runner: source → CPython → `--profile compiled-python` / `--profile pure-fasmg` → сравнение (`tests/test_differential_corpus.py` проверен на Windows x64; нативный запуск Linux/macOS/ARM64 описан в [`.github/workflows/ci-cross-os.yml`](../.github/workflows/ci-cross-os.yml) и ожидает прогона на remote CI runners).
+- [x] G0.4 Добавить общий runner: source → CPython → `--profile compiled-python` / `--profile pure-fasmg` → сравнение (`tests/test_differential_corpus.py` и `pyfasm verify` проверены на Windows x64 и в `.github/workflows/ci-cross-os.yml` / `.github/workflows/experimental-hosts.yml` на Linux x64, macOS x86_64 и macOS ARM64).
 - [x] G0.5 Инвентаризировать fallback/stub и library adapters (`N01–N04` в [COMPATIBILITY_MATRIX.md](COMPATIBILITY_MATRIX.md)); исправлены `PyObject_RichCompare` (`nan == nan`), целочисленные/IEEE-754 границы `pure-fasmg` и паритет CLI `check`/`compile`/`emit-asm`.
 - [x] G0.6 Согласовать README, metadata, recipe и docs с проверяемым subset;
   убрать claims universal/zero-overhead/полного Python. Target-OS run и
@@ -134,13 +134,13 @@ cache и число живых объектов. Ошибки IR обнаруж�
 
 Зависимости: G0, RFC G1; базовые smoke-проверки вести параллельно G1.
 
-- [~] G2.1 Перевести backend с FASM 1 на модульный `fasmg` (`src/pyfasm/fasmg_backend.py`, `src/pyfasm/pure_fasmg_backend.py`, `src/pyfasm/native_linker.py`) с разделением Win64 / System V / Apple FFI и динамической таблицей C-ABI (`pyapi_resolve_table` с `PyPy*` fallback и compatibility shims):
+- [x] G2.1 Перевести backend с FASM 1 на модульный `fasmg` (`src/pyfasm/fasmg_backend.py`, `src/pyfasm/pure_fasmg_backend.py`, `src/pyfasm/native_linker.py`) с разделением Win64 / System V / Apple FFI и динамической таблицей C-ABI (`pyapi_resolve_table` с `PyPy*` fallback и compatibility shims):
   - Windows `PE64` (включая многошардную сборку `MS64 COFF` через `link_coff64_objects_to_pe64` для `> 1200` функций) проверен нативным исполнением;
-  - POSIX `ELF64` (`linux`) и `Mach-O 64` (`macos`) с `dlopen(libpython)` и генерацией `.o` проверены сборкой через `fasmg` и инспекторами заголовков/импортов (`test_ir_optimizer_and_cross_os.py`); сборка `fasmg.darwin` и нативный запуск на Linux/macOS CI остаются отдельной проверкой целевой ОС.
+  - POSIX `ELF64` (`linux`) и `Mach-O 64` (`macos`, встроенный `src/pyfasm/bin/fasmg.darwin`) с `dlopen(libpython)` проверены структурно и нативным исполнением на `ubuntu-latest` и `macos-15-intel` в CI.
 - [~] G2.2 Разделить OS services и общую семантику: `pure_fasmg_backend.py` разделяет `VirtualAlloc`/`WriteFile`/`ExitProcess` (Win64), прямые syscalls (Linux) и `libSystem.B.dylib` (macOS).
 - [x] G2.3 Windows: PE sections, `.reloc`, импорты, последовательный 4 KB stack probe и **SEH `.pdata`/`.xdata` unwind-таблицы (`DataDirectory[3]` + отсортированные `RUNTIME_FUNCTION`)** реализованы в `native_linker.py` и проверены нативным исполнением.
-- [~] G2.4 Linux: ELF64 load segments, `PT_INTERP`, `PT_DYNAMIC`, импорты `libdl.so.2`/`libc.so.6` и `.o` релокации проверены структурно и ассемблированием (`fasmg.x64`); нативный запуск в Linux runner остаётся обязательным gate.
-- [~] G2.5 macOS x86-64: Mach-O 16 КБ-выровненные сегменты (`__PAGEZERO`, `__TEXT`, `__DATA`, `__LINKEDIT`), `LC_BUILD_VERSION` и `libSystem.B.dylib` импорты генерируются и проверены инспекторами; запуск в macOS runner требуется для runtime-приёмки.
+- [x] G2.4 Linux: ELF64 load segments, `PT_INTERP`, `PT_DYNAMIC`, импорты `libdl.so.2`/`libc.so.6` и `.o` релокации проверены структурно, ассемблированием (`fasmg.x64`) и живым исполнением на `ubuntu-latest` CI (`Python 3.12`, `No-GIL 3.13t`, `PyPy 3.10`).
+- [x] G2.5 macOS x86-64: Mach-O 16 КБ-выровненные сегменты (`__PAGEZERO`, `__TEXT`, `__DATA`, `__LINKEDIT`), `LC_BUILD_VERSION` и `libSystem.B.dylib` импорты генерируются через `fasmg.darwin` и подтверждены живым запуском на `macos-15-intel` CI.
 - [x] G2.6 Явно разделить host/target OS и arch в `ProjectCompiler`, `FasmgPythonBackend`, `AArch64Backend` и `PureFasmgBackend`, не смешивая генерацию cross-target бинарников с их нативным выполнением.
 
 Приёмка: аргументы 0–20, int/float/смешанные параметры, nested calls, recursion,
@@ -188,8 +188,8 @@ callee-saved и callbacks проходят реальные ABI probes на тр
 
 Зависимости: G1 IR, G2 platform contracts, общий corpus G3.
 
-- [~] G5.1 Target descriptor и кодогенератор AArch64 (`src/pyfasm/aarch64_backend.py`: регистры X0–X30/V0–V31, SysV/Darwin ARM64 calling convention, `sys.meta_path` Finder/Loader, `_runtime` path resolution, `Py_FinalizeEx`, `PyObject_RichCompare` + `cmp32_imm`, `linux-arm64` ELF64 `EM_AARCH64` и `macos-arm64` Mach-O). Проверена структурная генерация и листинг; реальный запуск Apple Silicon настроен в `.github/workflows/ci-cross-os.yml`.
-- [~] G5.2 Runtime/TLS/atomics и FFI для Apple ARM64, multi-module `_pyfasm_mod_entries` и `.app` packaging реализованы в `aarch64_backend.py`; живое исполнение на физическом `macos-15` ARM64 runner настроено в `ci-cross-os.yml` и ожидает прогона в GitHub Actions.
+- [~] G5.1 Target descriptor и кодогенератор AArch64 (`src/pyfasm/aarch64_backend.py`: регистры X0–X30/V0–V31, SysV/Darwin ARM64 calling convention, `sys.meta_path` Finder/Loader, `_runtime` path resolution, `Py_FinalizeEx`, `PyObject_RichCompare` + `cmp32_imm`, `linux-arm64` ELF64 `EM_AARCH64` и `macos-arm64` Mach-O). Живое исполнение `macos-arm64` прошло на `macos-15` в CI; `linux-arm64` проверен структурно (ожидает выделенного Linux ARM64 runner).
+- [x] G5.2 Runtime/TLS/atomics и FFI для Apple ARM64, multi-module `_pyfasm_mod_entries` и `.app` packaging реализованы в `aarch64_backend.py` и подтверждены живым исполнением на `macos-15` Apple Silicon CI (`Python 3.12`, `No-GIL 3.13t`, `codesign --verify --strict`).
 - [~] G5.3 Mach-O ARM64 16 КБ-выровненный генератор (`CPU_TYPE_ARM64`) с SHA-256 `LC_CODE_SIGNATURE` (ad-hoc linker-signed), GUI `.app` / `Info.plist` / `Resources` packager; воспроизводимый запуск и notarization требуют физического ARM64 macOS runner.
 - [~] G5.4 Генератор Universal fat Mach-O (`0xCAFEBABE`, `x86_64 + arm64`) реализован и структурно проверен; правило раздельной верификации обоих срезов перед релизом сохраняется.
 
@@ -234,10 +234,10 @@ first launch, native dependency collectors, runtime onedir, Conda collector,
 
 | Область | Реализованное состояние | Оставшаяся граница приёмки |
 | --- | --- | --- |
-| CPython/PyPy/No-GIL 18-рантайм матрица | `--profile compiled-python` проверен нативным исполнением на Windows x64 для 18 рантаймов (`CPython 3.8–3.16`, `No-GIL 3.13t–3.16t`, `PyPy 3.8–3.12`) + многопоточность | Прогон Linux/macOS CI jobs в `.github/workflows/ci-cross-os.yml` |
-| Крупные проекты, PE64 unwind и инкрементальный кэш | Многошардная сборка `COFF64 -> PE64` (`native_linker.py`) с `.pdata`/`.xdata` SEH unwind, библиотечным шардированием и кэшем `.obj` (`PYFASM_OBJ_CACHE`) | Кросс-OS прогон нативных проектов на Linux и macOS runners |
-| `--profile pure-fasmg`, CLI и callback policy | Standalone PE64/ELF64/Mach-O64 (Python `//`/`%`, `INT64_MIN // -1`, IEEE-754 `NaN`/`inf`/`-0.0`, intrinsics, сброс арены), единый `--profile` в `check`/`compile`/`emit-asm`, `--callback-policy=terminal\|report` | Вывод legacy `codegen_x64.py` после полной миграции legacy Win32 GUI/HTTP |
-| Cross-OS & Apple Silicon AArch64 | `ELF64` (x64/ARM64), `Mach-O64` (x64/ARM64 + `LC_CODE_SIGNATURE` + `sys.meta_path` + `Py_FinalizeEx`), `macos-universal`, `.app`, DWARF-4, workflow `.github/workflows/ci-cross-os.yml` | Сборка `fasmg.darwin` и фактический прогон на физических GitHub Linux/macOS runners |
+| CPython/PyPy/No-GIL 18-рантайм матрица | `--profile compiled-python` проверен нативным исполнением на Windows x64 для всех 18 рантаймов (`CPython 3.8–3.16`, `No-GIL 3.13t–3.16t`, `PyPy 3.8–3.12`), плюс Linux CI (`3.12`, `3.13t`, `PyPy 3.10`) и macOS CI (`x64 3.12`, `ARM64 3.12/3.13t`) | Полноразмерный GUI/ML интеграционный прогон `customtkinter`/`numpy`/`pygame` на Linux/macOS CI |
+| Крупные проекты, PE64 unwind и инкрементальный кэш | Многошардная сборка `COFF64 -> PE64` (`native_linker.py`) с `.pdata`/`.xdata` SEH unwind, библиотечным шардированием и кэшем `.obj` (`PYFASM_OBJ_CACHE`) | Регулярный CI-мониторинг тёплого кэша и RSS на POSIX |
+| `--profile pure-fasmg`, CLI и callback policy | Standalone PE64/ELF64/Mach-O64 (Python `//`/`%`, `INT64_MIN // -1`, IEEE-754 `NaN`/`inf`/`-0.0`, intrinsics, сброс арены), CLI по умолчанию использует `--profile compiled-python` (с автовыбором `pure` для `--target dll`/`myos`), `--callback-policy=terminal\|report` | Вывод legacy `codegen_x64.py` после полной миграции legacy Win32 GUI/HTTP |
+| Cross-OS & Apple Silicon AArch64 | `ELF64` x64 (`ubuntu-latest` CI), `Mach-O64` x64 через `fasmg.darwin` (`macos-15-intel` CI), `macos-arm64` + `.app` + `codesign` (`macos-15` ARM64 CI), `linux-arm64` & `macos-universal` & DWARF-4 (структурно) | Физический `linux-arm64` CI runner, Apple Developer ID notarization, host-прогон `macos-universal` |
 
 Связь со старым планом: N01/N02 → G0/G3; N03/N04 → G1/G3; P01–P04 → G4;
 A01 → G1/G2; A02/A03 → G3/G4; A04 → G4.5; Q01–Q04 → раздел 12; R01–R05

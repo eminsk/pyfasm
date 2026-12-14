@@ -12,6 +12,22 @@ behavior.
 
 ## [Unreleased]
 
+## [2.7.1] - 2026-12-14
+
+### Added
+- **`pyfasm verify` Diagnostics Engine** (`src/pyfasm/verifier.py`): built-in `--self-check` (ABI volatile-register audit, IR optimizer equivalence, pure-fasmg edges) and isolated differential project/package auditing (`-p PKG`, `--expr`, `--no-run`, `--json`).
+- **Compiler, Library, and Python Version Banners** (`src/pyfasm/diagnostics.py`, `cli.py`): error diagnostics, `pyfasm verify` failures, and unhandled compiler crashes include exact `Compiler=pyfasm64 ... | Library=... | Python=...` version metadata (`[PyFASM Env]`, `[Bug Info]`, `[PyFASM COMPILER BUG]`).
+- **Native macOS `fasmg.darwin`** (`src/pyfasm/bin/fasmg.darwin`) + `LC_BUILD_VERSION` and `HeaderPad` Mach-O64 adjustments for `--profile pure-fasmg` and `--profile compiled-python` on Intel macOS.
+- **IR & Runtime Optimizations**: scalar box/unbox fast caching, `PyDict_GetItem` cached global lookup, Conda environment collector + BOM source support, and atomic Windows `--onefile` cache extraction.
+
+### Changed
+- **Default CLI Profile (`cli.py`)**: `pyfasm compile`, `check`, and `emit-asm` now default to `--profile compiled-python` (automatically selecting `--profile pure` for legacy-only flags `--target dll`/`myos`, `--export-fasm`, `--callback-policy=report`, or `-O/--optimize`), while `PyFasmCompiler` Python API defaults remain unchanged for compatibility.
+- **Updated legacy `pure` hints** (`ast_parser.py`, `codegen_x64.py`) to point to `--profile compiled-python` alongside `--include-runtime`.
+
+### Fixed
+- **Verifier & Package Discovery**: exclude PyFASM's `__compiled__` module attribute in `pyfasm verify -p` comparisons, discover `PYTHONPATH` and Debian/Ubuntu `dist-packages` in `ProjectDependencyAnalyzer`, resolve project entries cleanly, and turn interactive GUI/event-loop timeouts during `verify` into clean skips.
+- **Cross-OS & Multi-Runtime Fixes**: fix PyPy 3.8 closure `defaults`/`kwdefaults` (`_pyfasm_wrap_func_obj` 10-tuple `env`), AArch64 `KeyError: 31` / `.bic_scalars` crash, ASLR x64 `rbx` preservation in `_pyfasm_init_func_type`, Windows CPython 3.8–3.10 `Py_SetPythonHome` + `PYTHONUTF8=1` handling, POSIX Free-Threaded `lib/pythonX.Yt/os.py` stdlib lookup (`3.13t`), and `PyPy` CI parity.
+
 ## [2.7.0] - 2026-12-14
 
 ### Added

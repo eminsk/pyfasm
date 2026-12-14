@@ -696,7 +696,7 @@ def _build_package_probe_script(package_name: str, extra_expr: Optional[str] = N
         "with warnings.catch_warnings():",
         "    warnings.simplefilter('ignore', DeprecationWarning)",
         "    ver = getattr(mod, '__version__', 'n/a')",
-        "attrs = len(dir(mod))",
+        "attrs = len([a for a in dir(mod) if a != '__compiled__'])",
         "extra = None",
     ]
     if extra_expr:
@@ -709,6 +709,20 @@ def _build_package_probe_script(package_name: str, extra_expr: Optional[str] = N
         body.append("extra = repr(callable(getattr(mod, 'CTk', None)))")
     body.append("print(json.dumps({'pkg': mod.__name__, 'version': str(ver), 'attrs': attrs, 'extra': extra}, sort_keys=True))")
     return "\n".join(body) + "\n"
+
+
+def _resolve_entry_file(src_path: Path) -> Optional[Path]:
+    """Resolve the runnable entry script for a file or project directory."""
+    if src_path.is_file():
+        return src_path
+    if not src_path.is_dir():
+        return None
+    for cand_name in ("main.py", "__main__.py", "app.py", "bot.py", "run.py", "index.py"):
+        cand = src_path / cand_name
+        if cand.is_file():
+            return cand
+    py_files = sorted(src_path.glob("*.py"))
+    return py_files[0] if py_files else None
 
 
 def verify_target(
@@ -778,12 +792,7 @@ def verify_target(
         # 2. Dependency & binary closure audit (for compiled-python)
         if profile == "compiled-python":
             try:
-                resolved_entry = src_path
-                if src_path.is_dir():
-                    for cand_name in ("main.py", "__main__.py", "app.py"):
-                        if (src_path / cand_name).is_file():
-                            resolved_entry = src_path / cand_name
-                            break
+                resolved_entry = _resolve_entry_file(src_path) or src_path
                 analyzer = ProjectDependencyAnalyzer(target=eff_target, python_executable=py_exe, compile_third_party=True)
                 plan = analyzer.analyze(resolved_entry, project_root=proj_root)
                 if not is_package:
@@ -825,12 +834,23 @@ def verify_target(
             )
             return report
 
-        entry_for_py = src_path if src_path.is_file() else (proj_root / "main.py")
-        if not entry_for_py.is_file():
-            report.items.append(CheckItem("differential_exec", "differential", "skip", "No runnable main.py in directory"))
+        entry_for_py = _resolve_entry_file(src_path)
+        if entry_for_py is None or not entry_for_py.is_file():
+            report.items.append(CheckItem("differential_exec", "differential", "skip", "No runnable entry .py in directory"))
             return report
 
-        ref = subprocess.run([py_exe, str(entry_for_py)], cwd=str(entry_for_py.parent), capture_output=True, text=True, timeout=60)
+        try:
+            ref = subprocess.run([py_exe, str(entry_for_py)], cwd=str(entry_for_py.parent), capture_output=True, text=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            report.items.append(
+                CheckItem(
+                    "differential_exec",
+                    "differential",
+                    "skip",
+                    "Reference script timed out (likely interactive GUI/event loop); re-run with --no-run or verify -p <package>",
+                )
+            )
+            return report
         if is_package and ref.returncode == 0 and ref.stdout.strip():
             try:
                 probe_info = json.loads(ref.stdout.strip().splitlines()[-1])
@@ -879,7 +899,18 @@ def verify_target(
         report.items.append(audit_binary_structure(out_bin, eff_target))
 
         clean_env = {k: v for k, v in os.environ.items() if k.upper() not in ("PYTHONHOME", "PYTHONPATH", "TCL_LIBRARY", "TK_LIBRARY")}
-        run_res = subprocess.run([str(out_bin)], cwd=str(dist_dir), env=clean_env, capture_output=True, text=True, timeout=60)
+        try:
+            run_res = subprocess.run([str(out_bin)], cwd=str(dist_dir), env=clean_env, capture_output=True, text=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            report.items.append(
+                CheckItem(
+                    "differential_exec",
+                    "differential",
+                    "fail",
+                    "Compiled binary timed out while reference Python exited cleanly",
+                )
+            )
+            return report
         if run_res.returncode != ref.returncode or run_res.stdout != ref.stdout:
             report.items.append(
                 CheckItem(

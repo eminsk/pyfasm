@@ -758,7 +758,7 @@ class ProjectDependencyAnalyzer:
 
                 probe = (
                     "import json, sys, sysconfig; "
-                    "sp = [p for p in sys.path if p and 'site-packages' in p.lower()]; "
+                    "sp = [p for p in sys.path if p and ('site-packages' in p.lower() or 'dist-packages' in p.lower())]; "
                     "print(json.dumps({"
                     "'base': sys.base_prefix, "
                     "'prefix': sys.prefix, "
@@ -793,7 +793,8 @@ class ProjectDependencyAnalyzer:
 
         sp_dirs: List[Path] = []
         for p_str in sys.path:
-            if p_str and "site-packages" in p_str.lower():
+            low = (p_str or "").lower()
+            if p_str and ("site-packages" in low or "dist-packages" in low):
                 p = Path(p_str)
                 if p.is_dir() and p.resolve() not in sp_dirs:
                     sp_dirs.append(p.resolve())
@@ -965,6 +966,14 @@ class ProjectDependencyAnalyzer:
             if self.python_executable is None
             else list(self.site_packages)
         )
+        raw_pypath = os.environ.get("PYTHONPATH", "")
+        if raw_pypath:
+            for env_entry in raw_pypath.split(os.pathsep):
+                env_entry = env_entry.strip()
+                if env_entry:
+                    env_p = Path(env_entry)
+                    if env_p.is_dir() and env_p.resolve() not in site_roots:
+                        site_roots.append(env_p.resolve())
         package_rules, project_cfg = load_external_package_manifests(proj_root, site_roots)
         for sp_rel in project_cfg.get("extra_search_paths", ()):
             p = (proj_root / str(sp_rel)).resolve()

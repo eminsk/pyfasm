@@ -680,7 +680,7 @@ class X64CodeGen:
             col_offset=col + 1 if col is not None else None,
             end_col_offset=end_col + 1 if end_col is not None and getattr(node, "end_lineno", ln) == ln else None,
             source_line=extract_source_line(src_file, ln, getattr(self.module, "source_files", None)),
-            hint="Use a supported API or bundle the project with `--include-runtime` to use the original Python implementation.",
+            hint="Use `--profile compiled-python` for full Python libraries, a supported API, or bundle with `--include-runtime`.",
         ))
 
     def _call_binding_error(self, node: ast.Call, message: str) -> None:
@@ -692,7 +692,7 @@ class X64CodeGen:
             file_path=src_file, lineno=ln,
             col_offset=col + 1 if col is not None else None,
             source_line=extract_source_line(src_file, ln, getattr(self.module, "source_files", None)),
-            hint="Correct the function call or use `bundle --include-runtime` for unsupported argument binding.",
+            hint="Use `--profile compiled-python`, correct the function call, or use `bundle --include-runtime`.",
         ))
 
     def _exception_semantics_error(self, node: ast.AST, message: str) -> None:
@@ -704,7 +704,7 @@ class X64CodeGen:
             file_path=src_file, lineno=ln,
             col_offset=col + 1 if col is not None else None,
             source_line=extract_source_line(src_file, ln, getattr(self.module, "source_files", None)),
-            hint="Use `bundle --include-runtime` for unsupported Python exception semantics.",
+            hint="Use `--profile compiled-python` or `bundle --include-runtime` for full Python exception/file semantics.",
         ))
 
     def _emit_runtime_failure(self, kind: str, *, with_message: bool = False, terminate: bool = True) -> None:
@@ -3141,8 +3141,8 @@ class X64CodeGen:
                             end_col_offset=end_col,
                             source_line=src_line,
                             hint=(
-                                f"Define '{sym}', import a supported implementation, or use "
-                                "`bundle --include-runtime` for the original Python libraries."
+                                f"Define '{sym}', compile with `--profile compiled-python`, import a supported "
+                                "implementation, or use `bundle --include-runtime`."
                             ),
                         )
                     )
@@ -11398,7 +11398,7 @@ include 'functions.inc'
                     message=f"Native {func_name}() does not support keyword arguments (key/default or **kwargs)",
                     file_path=src_file, lineno=getattr(call, "lineno", None),
                     col_offset=getattr(call, "col_offset", 0) + 1,
-                    hint="Use `pyfasm64 bundle --include-runtime` to preserve Python min/max semantics.",
+                    hint="Use `--profile compiled-python` or `pyfasm64 bundle --include-runtime` to preserve Python min/max semantics.",
                 ))
             is_max = (func_name == "max")
             if len(call.args) >= 2:
