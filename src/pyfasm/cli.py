@@ -10,6 +10,12 @@ from pathlib import Path
 from typing import List, Optional, Set, Tuple
 from pyfasm import __version__
 from pyfasm.compiler import PyFasmCompiler
+from pyfasm.diagnostics import (
+    describe_python_version,
+    extract_imported_package_names,
+    format_bug_environment,
+    resolve_library_versions,
+)
 
 
 def _format_markdown_table(table_lines: List[str]) -> List[str]:
@@ -198,7 +204,7 @@ def main() -> int:
     parser.add_argument(
         "-V", "--version",
         action="version",
-        version=f"%(prog)s {__version__} (Host Python: {sys.version.split()[0]})",
+        version=f"%(prog)s {__version__} ({describe_python_version()})",
     )
 
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -332,6 +338,33 @@ def main() -> int:
     p_verify.add_argument("--json", action="store_true", help="Print verification report as JSON")
 
     args = parser.parse_args()
+    try:
+        return _dispatch_cli(args, prog_name)
+    except Exception:
+        import traceback
+
+        src_or_pkg = getattr(args, "package", None) or getattr(args, "source", None) or getattr(args, "project_dir", None)
+        py_exec = getattr(args, "python_executable", None)
+        if getattr(args, "package", None):
+            lib_ver = resolve_library_versions([args.package], python_executable=py_exec, include_stdlib_marker=True)
+        elif src_or_pkg and Path(str(src_or_pkg)).exists():
+            pkgs = extract_imported_package_names(source_path=Path(str(src_or_pkg)))
+            lib_ver = resolve_library_versions(pkgs[:16], python_executable=py_exec) if pkgs else "stdlib/none"
+        else:
+            lib_ver = "pyfasm64 internal"
+        traceback.print_exc(file=sys.stderr)
+        print(
+            format_bug_environment(
+                library_version=lib_ver,
+                python_executable=py_exec,
+                prefix="[PyFASM COMPILER BUG]",
+            ),
+            file=sys.stderr,
+        )
+        return 1
+
+
+def _dispatch_cli(args: argparse.Namespace, prog_name: str) -> int:
 
     if args.command == "docs":
         doc_filename = "README_RU.md" if args.ru else "README.md"
@@ -445,6 +478,8 @@ def main() -> int:
                 app_bundle=getattr(args, "app_bundle", False),
             )
             if not success:
+                if "[PyFASM Env]" not in log:
+                    log = f"{log}\n{format_bug_environment(python_executable=args.python_executable)}"
                 print(f"[PyFASM ERROR] Project compilation failed:\n{log}", file=sys.stderr)
                 return 1
             print(f"[PyFASM SUCCESS] Compiled project with fasmg profile: {out_bin}")
@@ -467,6 +502,8 @@ def main() -> int:
         )
 
         if not success:
+            if "[PyFASM Env]" not in log:
+                log = f"{log}\n{format_bug_environment(python_executable=args.python_executable)}"
             print(f"[PyFASM ERROR] Project bundling failed:\n{log}", file=sys.stderr)
             return 1
 
@@ -515,6 +552,8 @@ def main() -> int:
             if log.lstrip().startswith(("error[", "warning[")):
                 print(log, file=sys.stderr)
             else:
+                if "[PyFASM Env]" not in log:
+                    log = f"{log}\n{format_bug_environment(python_executable=args.python_executable)}"
                 print(f"[PyFASM ERROR] Compilation failed:\n{log}", file=sys.stderr)
             return 1
 

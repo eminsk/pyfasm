@@ -27,6 +27,14 @@ import uuid
 import zipfile
 
 from pyfasm import ir
+from pyfasm.diagnostics import (
+    describe_python_version,
+    detect_third_party_packages_from_plan,
+    extract_imported_package_names,
+    format_bug_environment,
+    get_compiler_version,
+    resolve_library_versions,
+)
 from pyfasm.aarch64_backend import (
     AArch64Backend,
     CPU_SUBTYPE_ARM64_ALL,
@@ -53,6 +61,9 @@ class CompileProjectResult:
     asm_path: Optional[str] = None
     source_map_path: Optional[str] = None
     runtime_dir: Optional[str] = None
+    compiler_version: str = ""
+    library_version: str = ""
+    python_version: str = ""
 
 
 def _is_path_within(path: Path, parent: Path) -> bool:
@@ -318,10 +329,27 @@ class ProjectCompiler:
         optimize_ir: bool = True,
     ) -> CompileProjectResult:
         """Compile a Python script or multi-module project + packages to native Win64/Linux/macOS via `fasmg`."""
+        lib_ver_summary = "stdlib/none"
+        comp_ver_summary = f"pyfasm64 {get_compiler_version()}"
+        py_ver_summary = describe_python_version(python_executable)
+
+        def _fail_result(msg: str) -> CompileProjectResult:
+            full_log = msg
+            if "[PyFASM Env]" not in full_log:
+                full_log = f"{full_log}\n{format_bug_environment(compiler_version=comp_ver_summary, library_version=lib_ver_summary, python_version=py_ver_summary)}"
+            return CompileProjectResult(
+                success=False,
+                output_path="",
+                log=full_log,
+                compiler_version=comp_ver_summary,
+                library_version=lib_ver_summary,
+                python_version=py_ver_summary,
+            )
+
         try:
             norm_target = normalize_backend_target(target)
         except ValueError as exc:
-            return CompileProjectResult(success=False, output_path="", log=str(exc))
+            return _fail_result(str(exc))
 
         src = Path(source_path).resolve()
         if src.is_dir():
@@ -336,20 +364,16 @@ class ProjectCompiler:
                 py_cands = sorted(src.glob("*.py"))
                 entry_script = py_cands[0] if py_cands else None
             if entry_script is None:
-                return CompileProjectResult(
-                    success=False,
-                    output_path="",
-                    log=f"Could not find entry Python script in directory: {src}",
-                )
+                return _fail_result(f"Could not find entry Python script in directory: {src}")
         else:
             if not src.is_file():
-                return CompileProjectResult(
-                    success=False,
-                    output_path="",
-                    log=f"Source file not found: {src}",
-                )
+                return _fail_result(f"Source file not found: {src}")
             entry_script = src
             proj_root = Path(project_root).resolve() if project_root else src.parent
+
+        pre_pkgs = extract_imported_package_names(source_path=src if src.is_dir() else entry_script)
+        if pre_pkgs:
+            lib_ver_summary = resolve_library_versions(pre_pkgs[:16], python_executable=python_executable)
 
         os_family = target_os_family(norm_target)
         default_ext = ".exe" if os_family == "win64" else (".elf" if os_family == "linux" else (".app" if app_bundle else ".macho"))
@@ -372,6 +396,9 @@ class ProjectCompiler:
             project_root=proj_root,
             extra_search_paths=extra_search_paths,
         )
+        plan_libs = detect_third_party_packages_from_plan(plan, python_executable=python_executable)
+        if plan_libs != "stdlib/none":
+            lib_ver_summary = plan_libs
 
         # Lower all discovered pure-Python modules to verified IRProgram
         module_sources: List[Tuple[str, str, str, bool]] = []
@@ -383,11 +410,7 @@ class ProjectCompiler:
         try:
             prog = ir.lower_project_to_ir_program(module_sources, entry_module="__main__", optimize=optimize_ir)
         except Exception as exc:
-            return CompileProjectResult(
-                success=False,
-                output_path="",
-                log=f"IR lowering failed: {type(exc).__name__}: {exc}",
-            )
+            return _fail_result(f"IR lowering failed: {type(exc).__name__}: {exc}")
 
         python_lib = detect_python_lib_path(python_executable, target=norm_target)
         ver_tag = f"python{plan.target_py_ver[0]}.{plan.target_py_ver[1]}"
@@ -413,7 +436,7 @@ class ProjectCompiler:
                         x64_bin = Path(utmp) / "x64.macho"
                         ok_x64, log_x64 = self.fasm_runner.assemble_fasmg(x64_asm, str(x64_bin))
                         if not ok_x64:
-                            return CompileProjectResult(success=False, output_path="", log=f"macOS x64 slice failed:\n{log_x64}")
+                            return _fail_result(f"macOS x64 slice failed:\n{log_x64}")
                         x64_bytes = x64_bin.read_bytes()
                     bin_bytes = combine_universal_macho([
                         (CPU_TYPE_X86_64, CPU_SUBTYPE_X86_64_ALL, x64_bytes),
@@ -460,6 +483,9 @@ class ProjectCompiler:
                     asm_path=asm_path_out,
                     source_map_path=src_map_out,
                     runtime_dir=str(out_exe / "Contents" / "Resources" / "_runtime"),
+                    compiler_version=comp_ver_summary,
+                    library_version=lib_ver_summary,
+                    python_version=py_ver_summary,
                 )
 
             out_exe.write_bytes(bin_bytes)
@@ -479,6 +505,9 @@ class ProjectCompiler:
                 asm_path=asm_path_out,
                 source_map_path=src_map_out,
                 runtime_dir=str(rt_dir),
+                compiler_version=comp_ver_summary,
+                library_version=lib_ver_summary,
+                python_version=py_ver_summary,
             )
 
         project_mod_names: Tuple[str, ...] = tuple(
@@ -513,7 +542,7 @@ class ProjectCompiler:
                     project_modules=project_mod_names,
                 )
                 if not ok:
-                    return CompileProjectResult(success=False, output_path="", log=log)
+                    return _fail_result(log)
                 self._postprocess_executable(inner_exe, norm_target)
                 self._stage_runtime(
                     plan,
@@ -531,7 +560,7 @@ class ProjectCompiler:
                     target=norm_target,
                 )
                 if not ok_1f:
-                    return CompileProjectResult(success=False, output_path="", log=f"Onefile packaging failed:\n{log_1f}")
+                    return _fail_result(f"Onefile packaging failed:\n{log_1f}")
                 return self._finish_project_build(
                     out_exe=out_exe,
                     log=log + "\n" + log_1f,
@@ -541,6 +570,9 @@ class ProjectCompiler:
                     asm_path_out=None,
                     keep_asm=keep_asm,
                     runtime_dir=None,
+                    compiler_version=comp_ver_summary,
+                    library_version=lib_ver_summary,
+                    python_version=py_ver_summary,
                 )
 
         # Onedir native distribution: <out_exe> + <out_exe.parent>/_runtime/
@@ -563,7 +595,7 @@ class ProjectCompiler:
                     project_modules=project_mod_names,
                 )
                 if not ok:
-                    return CompileProjectResult(success=False, output_path="", log=log)
+                    return _fail_result(log)
                 rt_stage = Path(atmp) / "_runtime"
                 self._stage_runtime(plan, python_lib=python_lib, runtime_dir=rt_stage, include_stdlib=include_stdlib, target=os_family)
                 create_macos_app_bundle(
@@ -582,6 +614,9 @@ class ProjectCompiler:
                 asm_path_out=asm_path_out,
                 keep_asm=keep_asm,
                 runtime_dir=str(out_exe / "Contents" / "MacOS" / "_runtime"),
+                compiler_version=comp_ver_summary,
+                library_version=lib_ver_summary,
+                python_version=py_ver_summary,
             )
 
         out_exe.parent.mkdir(parents=True, exist_ok=True)
@@ -601,7 +636,7 @@ class ProjectCompiler:
             project_modules=project_mod_names,
         )
         if not ok:
-            return CompileProjectResult(success=False, output_path="", log=log)
+            return _fail_result(log)
         post = self._postprocess_executable(out_exe, norm_target)
         if post:
             log = log + "\n" + post
@@ -624,6 +659,9 @@ class ProjectCompiler:
             asm_path_out=asm_path_out,
             keep_asm=keep_asm,
             runtime_dir=str(rt_dir),
+            compiler_version=comp_ver_summary,
+            library_version=lib_ver_summary,
+            python_version=py_ver_summary,
         )
 
     def _assemble_target_binary(
@@ -773,6 +811,9 @@ class ProjectCompiler:
         asm_path_out: Optional[str],
         keep_asm: bool,
         runtime_dir: Optional[str],
+        compiler_version: str = "",
+        library_version: str = "",
+        python_version: str = "",
     ) -> CompileProjectResult:
         src_map_out: Optional[str] = None
         if keep_asm:
@@ -790,4 +831,7 @@ class ProjectCompiler:
             asm_path=asm_path_out,
             source_map_path=src_map_out,
             runtime_dir=runtime_dir,
+            compiler_version=compiler_version,
+            library_version=library_version,
+            python_version=python_version,
         )

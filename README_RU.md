@@ -157,7 +157,7 @@ pyfasm64 compile fast_math.py --profile pure-fasmg --target linux -o fast_math.e
 
 ## Тестирование и границы поддержки ОС
 
-* **Верификация на Windows x64:** **`1019 passed, 5 skipped`** (`uv run pytest`: 1 macOS-тест на Windows + 4 теста локальных отсутствующих демо-файлов), включая дифференциальный корпус, SEH `.pdata`/`.xdata`, кэш шардов, 50k тест памяти, 8-поточную нагрузку и встроенный аудит `pyfasm verify`.
+* **Верификация на Windows x64:** **`1020 passed, 5 skipped`** (`uv run pytest`: 1 macOS-тест на Windows + 4 теста локальных отсутствующих демо-файлов), включая дифференциальный корпус, SEH `.pdata`/`.xdata`, кэш шардов, 50k тест памяти, 8-поточную нагрузку и встроенный аудит `pyfasm verify`.
 * **Linux, Intel macOS и Apple Silicon:** генерация форматов (`ELF64 x64/ARM64`, `Mach-O64`, 16 КБ `macos-arm64` с SHA-256 `LC_CODE_SIGNATURE`, `macos-universal`, `.app`, `DWARF-4`) проверена структурно; живой запуск на раннерах `ubuntu-latest`, `macos-15` (ARM64) и `macos-15-intel` выполняется в [`.github/workflows/ci-cross-os.yml`](https://github.com/eminsk/pyfasm/blob/main/.github/workflows/ci-cross-os.yml). См. [Матрицу совместимости](https://github.com/eminsk/pyfasm/blob/main/docs/COMPATIBILITY_MATRIX.md).
 
 ---

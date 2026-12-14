@@ -34,6 +34,14 @@ import tempfile
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from pyfasm import ir
+from pyfasm.diagnostics import (
+    describe_python_version,
+    detect_third_party_packages_from_plan,
+    extract_imported_package_names,
+    format_bug_environment,
+    get_compiler_version,
+    resolve_library_versions,
+)
 from pyfasm.fasm_runner import FasmRunner
 
 _DC_SLOTS: Dict[str, bool] = {"slots": True} if sys.version_info >= (3, 10) else {}
@@ -57,6 +65,17 @@ class VerificationReport:
     target: str
     interpreter: str
     items: List[CheckItem] = field(default_factory=list)
+    compiler_version: str = ""
+    library_version: str = ""
+    python_version: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.compiler_version:
+            self.compiler_version = f"pyfasm64 {get_compiler_version()}"
+        if not self.python_version:
+            self.python_version = describe_python_version(self.interpreter or None)
+        if not self.library_version:
+            self.library_version = "stdlib/none"
 
     @property
     def passed(self) -> bool:
@@ -81,6 +100,9 @@ class VerificationReport:
             "passed": self.passed,
             "target": self.target,
             "interpreter": self.interpreter,
+            "compiler_version": self.compiler_version,
+            "library_version": self.library_version,
+            "python_version": self.python_version,
             "counts": self.counts(),
             "items": [
                 {
@@ -97,7 +119,8 @@ class VerificationReport:
     def format_text(self) -> str:
         c = self.counts()
         lines = [
-            f"[PyFASM Verify] Target={self.target} | Python={self.interpreter}",
+            f"[PyFASM Verify] Target={self.target} | Compiler={self.compiler_version} | Library={self.library_version} | Python={self.python_version}",
+            f"Interpreter: {self.interpreter}",
             f"Summary: {c['pass']} passed, {c['fail']} failed, {c['skip']} skipped",
         ]
         for item in self.items:
@@ -106,6 +129,15 @@ class VerificationReport:
             if item.details and item.status == "fail":
                 for dline in item.details.strip().splitlines()[:8]:
                     lines.append(f"         {dline}")
+        if not self.passed:
+            lines.append(
+                format_bug_environment(
+                    compiler_version=self.compiler_version,
+                    library_version=self.library_version,
+                    python_version=self.python_version,
+                    prefix="[Bug Info]",
+                )
+            )
         return "\n".join(lines)
 
 
@@ -480,7 +512,14 @@ def verify_compiler_selfcheck(
 
     py_exe = str(Path(python_executable).resolve()) if python_executable else sys.executable
     host_target = _host_native_target() or "win64"
-    report = VerificationReport(target=host_target, interpreter=py_exe)
+    comp_ver = f"pyfasm64 {get_compiler_version()}"
+    report = VerificationReport(
+        target=host_target,
+        interpreter=py_exe,
+        compiler_version=comp_ver,
+        library_version=f"{comp_ver} (compiler self-check)",
+        python_version=describe_python_version(py_exe),
+    )
 
     runner = FasmRunner()
     try:
@@ -651,10 +690,12 @@ def verify_compiler_selfcheck(
 def _build_package_probe_script(package_name: str, extra_expr: Optional[str] = None) -> str:
     top_pkg = package_name.split(".")[0]
     body = [
-        "import importlib, json, sys",
+        "import importlib, json, sys, warnings",
         f"import {top_pkg}",
         f"mod = importlib.import_module({package_name!r})",
-        "ver = getattr(mod, '__version__', 'n/a')",
+        "with warnings.catch_warnings():",
+        "    warnings.simplefilter('ignore', DeprecationWarning)",
+        "    ver = getattr(mod, '__version__', 'n/a')",
         "attrs = len(dir(mod))",
         "extra = None",
     ]
@@ -689,7 +730,22 @@ def verify_target(
 
     py_exe = str(Path(python_executable).resolve()) if python_executable else sys.executable
     eff_target = normalize_backend_target(target or _host_native_target() or "win64")
-    report = VerificationReport(target=eff_target, interpreter=py_exe)
+    init_lib_ver = "stdlib/none"
+    if is_package:
+        init_lib_ver = resolve_library_versions([source_or_package], python_executable=py_exe, include_stdlib_marker=True)
+    else:
+        raw_probe = Path(source_or_package).resolve()
+        if raw_probe.exists():
+            imp_pkgs = extract_imported_package_names(source_path=raw_probe)
+            if imp_pkgs:
+                init_lib_ver = resolve_library_versions(imp_pkgs[:16], python_executable=py_exe, include_stdlib_marker=False)
+    report = VerificationReport(
+        target=eff_target,
+        interpreter=py_exe,
+        compiler_version=f"pyfasm64 {get_compiler_version()}",
+        library_version=init_lib_ver,
+        python_version=describe_python_version(py_exe),
+    )
 
     with tempfile.TemporaryDirectory(prefix="pyfasm_verify_tgt_") as td:
         tmp = Path(td)
@@ -730,6 +786,10 @@ def verify_target(
                             break
                 analyzer = ProjectDependencyAnalyzer(target=eff_target, python_executable=py_exe, compile_third_party=True)
                 plan = analyzer.analyze(resolved_entry, project_root=proj_root)
+                if not is_package:
+                    plan_libs = detect_third_party_packages_from_plan(plan, python_executable=py_exe)
+                    if plan_libs != "stdlib/none":
+                        report.library_version = plan_libs
                 missing_assets = [str(a.src) for a in [*plan.assets, *plan.dlls] if not a.src.is_file()]
                 if missing_assets:
                     report.items.append(
@@ -771,6 +831,16 @@ def verify_target(
             return report
 
         ref = subprocess.run([py_exe, str(entry_for_py)], cwd=str(entry_for_py.parent), capture_output=True, text=True, timeout=60)
+        if is_package and ref.returncode == 0 and ref.stdout.strip():
+            try:
+                probe_info = json.loads(ref.stdout.strip().splitlines()[-1])
+                pver = str(probe_info.get("version") or "").strip()
+                if pver and pver != "n/a" and "(not installed" in report.library_version:
+                    report.library_version = f"{source_or_package} {pver}"
+                elif pver and pver != "n/a" and report.library_version == source_or_package:
+                    report.library_version = f"{source_or_package} {pver}"
+            except Exception:
+                pass
         if is_package and ref.returncode != 0:
             report.items.append(
                 CheckItem(

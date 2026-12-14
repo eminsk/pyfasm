@@ -200,6 +200,63 @@ def test_verifier_selfcheck_package_and_cli_json(tmp_path: Path, monkeypatch, ca
     payload = json.loads(capsys.readouterr().out)
     assert payload["passed"] is True
     assert payload["counts"]["fail"] == 0
+    assert "pyfasm64" in payload["compiler_version"]
+    assert payload["library_version"]
+    assert payload["python_version"]
+
+
+def test_bug_reports_include_compiler_library_and_python_versions(tmp_path: Path, monkeypatch, capsys):
+    from pyfasm import __version__
+    from pyfasm.compiler import PyFasmCompiler
+
+    # 1. Library verification failure (missing/buggy package + installed package with version)
+    miss_rep = verify_target("pyfasm_nonexistent_pkg_999", is_package=True, include_stdlib=False)
+    assert not miss_rep.passed
+    miss_txt = miss_rep.format_text()
+    assert f"Compiler=pyfasm64 {__version__}" in miss_txt
+    assert "Library=pyfasm_nonexistent_pkg_999" in miss_txt
+    assert "Python=" in miss_txt
+    assert "[Bug Info]" in miss_txt
+    miss_dict = miss_rep.to_dict()
+    assert miss_dict["compiler_version"] == f"pyfasm64 {__version__}"
+    assert "pyfasm_nonexistent_pkg_999" in miss_dict["library_version"]
+    assert miss_dict["python_version"]
+
+    # 2. Installed library failure includes exact package version + compiler + Python
+    fake_pkg = tmp_path / "demo_buggy_lib"
+    fake_pkg.mkdir()
+    (fake_pkg / "__init__.py").write_text('__version__ = "9.8.7"\ndef fail():\n    raise ValueError("lib-bug")\n', encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    lib_rep = verify_target("demo_buggy_lib", is_package=True, include_stdlib=False, probe_expr="mod.fail()")
+    assert not lib_rep.passed
+    lib_txt = lib_rep.format_text()
+    assert f"Compiler=pyfasm64 {__version__}" in lib_txt
+    assert "Library=demo_buggy_lib 9.8.7" in lib_txt
+    assert "Python=" in lib_txt
+    assert "[Bug Info]" in lib_txt
+
+    # 3. Compiler error log (DiagnosticReport.format_all) carries Compiler + Library + Python
+    bad_src = tmp_path / "bad_with_pytest.py"
+    bad_src.write_text("import pytest\ndef broken(:\n    pass\n", encoding="utf-8")
+    ok, _, log = PyFasmCompiler().compile_file(str(bad_src), keep_asm=False)
+    assert not ok
+    assert f"Compiler=pyfasm64 {__version__}" in log
+    assert f"Library=pytest {pytest.__version__}" in log
+    assert "Python=" in log
+
+    # 4. Unhandled internal compiler crash in CLI prints [PyFASM COMPILER BUG] banner with all 3 versions
+    def _boom(*args, **kwargs):
+        raise RuntimeError("simulated internal compiler bug")
+
+    monkeypatch.setattr("pyfasm.cli.PyFasmCompiler.compile_file", _boom)
+    monkeypatch.setattr(sys, "argv", ["pyfasm", "compile", str(bad_src), "--profile", "pure-fasmg"])
+    assert cli.main() == 1
+    captured_err = capsys.readouterr().err
+    assert "[PyFASM COMPILER BUG]" in captured_err
+    assert f"Compiler=pyfasm64 {__version__}" in captured_err
+    assert f"Library=pytest {pytest.__version__}" in captured_err
+    assert "Python=" in captured_err
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows concurrent onefile atomic cache test")

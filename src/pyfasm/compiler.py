@@ -11,7 +11,17 @@ from pathlib import Path
 from typing import Tuple, Optional, List, Dict, Any
 from pyfasm.ast_parser import AstAnalyzer, ParsedModule
 from pyfasm.codegen_x64 import X64CodeGen
-from pyfasm.diagnostics import DiagnosticReport, PyFasmCompileError, VALID_TARGETS, format_fasm_error, extract_source_line
+from pyfasm.diagnostics import (
+    DiagnosticReport,
+    PyFasmCompileError,
+    VALID_TARGETS,
+    describe_python_version,
+    extract_imported_package_names,
+    extract_source_line,
+    format_bug_environment,
+    format_fasm_error,
+    resolve_library_versions,
+)
 from pyfasm.fasm_runner import FasmRunner
 from pyfasm.runtime_callback_checks import VALID_CALLBACK_POLICIES
 
@@ -39,6 +49,20 @@ class PyFasmCompiler:
         else:
             self.py_version = py_version
             self.py_micro = 0
+
+    @staticmethod
+    def _populate_report_env(
+        report: DiagnosticReport,
+        source_path: Optional[Path] = None,
+        python_executable: Optional[str] = None,
+    ) -> None:
+        pkgs = extract_imported_package_names(source_path=source_path) if source_path is not None else []
+        lib_str = (
+            resolve_library_versions(pkgs[:16], python_executable=python_executable)
+            if pkgs
+            else "stdlib/none"
+        )
+        report.set_environment(library_version=lib_str, python_executable=python_executable)
 
     @staticmethod
     def _prepare_compile_inputs(
@@ -377,6 +401,7 @@ class PyFasmCompiler:
             source_path, target, profile=profile, callback_policy=callback_policy
         )
         self.last_diagnostics = report
+        self._populate_report_env(report, src_file or Path(source_path))
         if report.has_errors or src_file is None or project_dir is None:
             return False, report
 
@@ -443,6 +468,7 @@ class PyFasmCompiler:
             source_path, target, profile=profile, callback_policy=callback_policy
         )
         self.last_diagnostics = report
+        self._populate_report_env(report, src_file or Path(source_path))
         if report.has_errors or src_file is None or project_dir is None:
             return False, "", report
 
@@ -563,6 +589,7 @@ class PyFasmCompiler:
             source_path, target, profile=profile, callback_policy=callback_policy
         )
         self.last_diagnostics = report
+        self._populate_report_env(report, src_file or Path(source_path), python_executable=python_executable)
         if report.has_errors or src_file is None or project_dir is None:
             return False, "", report.format_all()
 
@@ -595,6 +622,8 @@ class PyFasmCompiler:
             out_bin.parent.mkdir(parents=True, exist_ok=True)
             asm_out = str(out_bin.with_suffix(".asm")) if keep_asm else None
             ok, log = self.fasm_runner.assemble_fasmg(art.asm_code, str(out_bin), asm_file_path=asm_out, keep_asm=keep_asm)
+            if not ok and "[PyFASM Env]" not in log:
+                log = f"{log}\n{format_bug_environment(library_version=report.library_version, python_version=report.python_version)}"
             if ok and os_fam != "win64":
                 try:
                     os.chmod(out_bin, 0o755)
@@ -736,10 +765,14 @@ class PyFasmCompiler:
                         return (
                             False,
                             str(out_bin),
-                            f"{log}\nAd-hoc code signing failed: {sign_log}",
+                            f"{log}\nAd-hoc code signing failed: {sign_log}\n{format_bug_environment(library_version=report.library_version, python_version=report.python_version)}",
                         )
                 except OSError as exc:
-                    return False, str(out_bin), f"{log}\nAd-hoc code signing failed: {exc}"
+                    return (
+                        False,
+                        str(out_bin),
+                        f"{log}\nAd-hoc code signing failed: {exc}\n{format_bug_environment(library_version=report.library_version, python_version=report.python_version)}",
+                    )
 
         if export_fasm_dir:
             from pyfasm.fasm_exporter import FasmExporter
