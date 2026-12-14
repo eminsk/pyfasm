@@ -22,7 +22,9 @@ from pyfasm.project_compiler import ProjectCompiler
 
 def test_pe_import_scanner_inspects_real_python_binaries():
     py_dir = Path(sys.base_prefix)
-    dlls = sorted(py_dir.glob("python3*.dll"))
+    dlls = sorted(py_dir.glob("python3[0-9][0-9]*.dll"))
+    if not dlls:
+        dlls = [d for d in sorted(py_dir.glob("python3*.dll")) if d.stem.lower() not in ("python3", "python3t")]
     assert dlls
     imports = inspect_pe_imports(dlls[0])
     low_imports = {d.lower() for d in imports}

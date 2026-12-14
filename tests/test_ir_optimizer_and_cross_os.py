@@ -9,6 +9,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import sysconfig
 
 import pytest
 
@@ -267,6 +268,10 @@ def main():
         assert reg in mix_prolog
 
     elf_path = tmp_path / "app.elf"
+    try:
+        runner.locate_fasmg()
+    except FileNotFoundError:
+        return
     ok_elf, log_elf = runner.assemble_fasmg(elf_asm, str(elf_path))
     assert ok_elf, log_elf
     elf_data = elf_path.read_bytes()
@@ -341,6 +346,21 @@ data_dirs = ["data"]
     assert any(a.rel_dest == "data/cfg.json" for a in plan.assets)
 
     # Cross-compile Linux ELF64 & macOS MachO64 projects via CLI `--profile compiled-python`
+    try:
+        FasmRunner().locate_fasmg()
+    except FileNotFoundError:
+        # On hosts without `fasmg` (e.g. macOS before fasmg.darwin bundling), verify emit-asm cleanly
+        for target in ("linux", "macos"):
+            out_s = tmp_path / "dist" / target / "cross.asm"
+            monkeypatch.setattr(
+                sys,
+                "argv",
+                ["pyfasm64", "emit-asm", str(proj / "main.py"), "--target", target, "--profile", "compiled-python", "-o", str(out_s)],
+            )
+            assert cli.main() == 0
+            assert out_s.is_file() and out_s.stat().st_size > 0
+        return
+
     for target, out_name, magic in (
         ("linux", "cross.elf", b"\x7fELF"),
         ("macos", "cross.macho", b"\xcf\xfa\xed\xfe"),
@@ -383,7 +403,7 @@ data_dirs = ["data"]
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows No-GIL verification")
 def test_pe64_nogil_free_threaded_if_installed(tmp_path: Path):
     base_parent = Path(sys.base_prefix).parent
-    if hasattr(sys, "_is_gil_enabled"):
+    if sysconfig.get_config_var("Py_GIL_DISABLED") == 1:
         nogil_py: Optional[Path] = Path(sys.executable)
     else:
         nogil_py = next(

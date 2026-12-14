@@ -294,7 +294,7 @@ def test_sharded_coff64_and_native_linker_execution(tmp_path: Path):
 
 
 def test_aarch64_elf_macho_universal_and_app_bundle(tmp_path: Path):
-    src = "def f(x: int) -> int:\n    return x * 2\nprint(f(21))\n"
+    src = "def neg(n: int, y: float) -> float:\n    return float(-n) + (-y)\ndef f(x: int) -> int:\n    return x * 2\nprint(f(21), neg(3, 1.5))\n"
     mod = ir.lower_python_to_ir(src)
     prog = ir.IRProgram(modules={"__main__": mod}, entry_module="__main__", all_functions=dict(mod.functions))
 

@@ -133,10 +133,16 @@ class ProjectCompiler:
                 plan.python_base / "lib" / ver_tag,
             ]
             lib_src = next((p for p in lib_candidates if p is not None and p.is_dir()), None)
+            if norm_target == "win64" or plan.is_pypy:
+                lib_dst = runtime_dir / "Lib"
+                dyn_dst = runtime_dir / ("DLLs" if norm_target == "win64" else "lib-dynload")
+            else:
+                lib_dst = runtime_dir / "lib" / ver_tag
+                dyn_dst = lib_dst / "lib-dynload"
             if lib_src is not None:
                 _copy_tree_filtered(
                     lib_src,
-                    runtime_dir / "Lib",
+                    lib_dst,
                     skip_names=("__pycache__", ".git", "site-packages", "test", "idlelib", "ensurepip"),
                 )
             for pypy_extra in ("lib_pypy", "lib-python"):
@@ -150,8 +156,7 @@ class ProjectCompiler:
             ]
             for d_src in dyn_candidates:
                 if d_src is not None and d_src.is_dir():
-                    dst_sub = "DLLs" if norm_target == "win64" else "lib-dynload"
-                    _copy_tree_filtered(d_src, runtime_dir / dst_sub, skip_names=("__pycache__",))
+                    _copy_tree_filtered(d_src, dyn_dst, skip_names=("__pycache__",))
                     break
 
         # 3. Tcl/Tk runtime trees for tkinter / customtkinter / matplotlib TkAgg
@@ -361,7 +366,8 @@ class ProjectCompiler:
             )
 
         python_lib = detect_python_lib_path(python_executable, target=norm_target)
-        extra_paths: Tuple[str, ...] = () if os_family == "win64" else ("Lib", "lib-dynload")
+        ver_tag = f"python{plan.target_py_ver[0]}.{plan.target_py_ver[1]}"
+        extra_paths: Tuple[str, ...] = () if os_family == "win64" else (f"lib/{ver_tag}", f"lib/{ver_tag}/lib-dynload")
 
         # Dispatch AArch64 (`linux-arm64`, `macos-arm64`, `macos-universal`) vs x86-64 `fasmg`
         if norm_target in ("linux-arm64", "macos-arm64", "macos-universal"):

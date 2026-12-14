@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+import re
 import shutil
 import struct
+import sys
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from pyfasm import ir
@@ -1420,12 +1422,12 @@ class AArch64Backend:
 
         if isinstance(inst, ir.ScalarUnaryOp):
             if inst.dst.ir_type == ir.IRType.FLOAT64:
-                self._load_val_fpr(16, inst.src)
+                self._load_val_fpr(16, inst.operand)
                 if inst.op == "-":
                     asm.fneg(16, 16)
                 self._store_val_fpr(inst.dst, 16)
             else:
-                self._load_val_gpr(_SCR0, inst.src)
+                self._load_val_gpr(_SCR0, inst.operand)
                 if inst.op == "-":
                     asm.neg(_SCR0, _SCR0)
                 elif inst.op == "~":
@@ -3071,6 +3073,10 @@ class AArch64Backend:
         asm.data_u64(0)
         asm.data_label("imp_exit", 8)
         asm.data_u64(0)
+        asm.data_label("imp_setenv", 8)
+        asm.data_u64(0)
+        asm.data_label("imp_access", 8)
+        asm.data_u64(0)
 
         rt_buf = "_pyfasm_rt_dir_u8"
         asm.bss_alloc(rt_buf, 1024, 8)
@@ -3258,6 +3264,95 @@ class AArch64Backend:
         asm.b(".boot_py_ready")
 
         asm.label(".boot_cpython")
+        # Probe staged <rt_dir>lib/pythonX.Y/os.py before Py_InitializeEx (or host python_lib home)
+        m_ver = re.search(r"python(\d+)\.(\d+)", python_lib.name)
+        ver_tag = f"python{m_ver.group(1)}.{m_ver.group(2)}" if m_ver else f"python{sys.version_info.major}.{sys.version_info.minor}"
+        if python_lib.parent.name in ("lib", "lib64", "bin"):
+            py_home_path = python_lib.parent.parent
+        elif python_lib.parent.parent.name in ("lib", "lib64"):
+            py_home_path = python_lib.parent.parent.parent
+        else:
+            py_home_path = python_lib.parent
+        py_home_str = str(py_home_path).replace("\\", "/")
+        os_rel_c = asm.cstr(f"lib/{ver_tag}/os.py")
+        py_home_c = asm.cstr(py_home_str)
+        py_home_os_c = asm.cstr(f"{py_home_str.rstrip('/')}/lib/{ver_tag}/os.py")
+        env_pyhome_c = asm.cstr("PYTHONHOME")
+
+        asm.sub_imm(_SP, _SP, 1024)
+        asm.mov_sp(22, _SP)
+        asm.adrp_add(23, rt_buf)
+        asm.movz(24, 0)  # offset / rt_dir length
+        asm.label(".pxh_cp1")
+        asm.add_reg(_SCR1, 23, 24)
+        asm.ldrb(_SCR0, _SCR1, 0)
+        asm.cbz32(_SCR0, ".pxh_cat_os")
+        asm.add_reg(_SCR2, 22, 24)
+        asm.strb(_SCR0, _SCR2, 0)
+        asm.add_imm(24, 24, 1)
+        asm.cmp_imm(24, 900)
+        asm.b_cond("lt", ".pxh_cp1")
+        asm.b(".pxh_try_host")
+
+        asm.label(".pxh_cat_os")
+        asm.add_reg(25, 22, 24)  # append cursor (keep x24 = rt_dir len)
+        asm.adrp_add(_SCR3, os_rel_c)
+        asm.label(".pxh_cp2")
+        asm.ldrb(_SCR0, _SCR3, 0)
+        asm.strb(_SCR0, 25, 0)
+        asm.add_imm(_SCR3, _SCR3, 1)
+        asm.add_imm(25, 25, 1)
+        asm.cbnz32(_SCR0, ".pxh_cp2")
+
+        asm.mov(0, 22)
+        asm.movz(1, 0)
+        asm.adrp_ldr(_IP0, "imp_access")
+        asm.blr(_IP0)
+        asm.cbnz32(0, ".pxh_try_host")
+
+        asm.add_reg(_SCR1, 22, 24)
+        asm.strb(_XZR, _SCR1, 0)
+        asm.label(".pxh_strip_sl")
+        asm.cmp_imm(24, 1)
+        asm.b_cond("le", ".pxh_set_rt")
+        asm.sub_imm(_SCR1, 24, 1)
+        asm.add_reg(_SCR2, 22, _SCR1)
+        asm.ldrb(_SCR0, _SCR2, 0)
+        asm.cmp_imm(_SCR0, ord("/"))
+        asm.b_cond("ne", ".pxh_set_rt")
+        asm.mov(24, _SCR1)
+        asm.strb(_XZR, _SCR2, 0)
+        asm.b(".pxh_strip_sl")
+
+        asm.label(".pxh_set_rt")
+        asm.adrp_add(0, env_pyhome_c)
+        asm.mov(1, 22)
+        asm.movz(2, 1)
+        asm.adrp_ldr(_IP0, "imp_setenv")
+        asm.blr(_IP0)
+        asm.b(".pxh_done")
+
+        asm.label(".pxh_try_host")
+        asm.adrp_add(0, env_pyhome_c)
+        asm.adrp_ldr(_IP0, "imp_getenv")
+        asm.blr(_IP0)
+        asm.cbz(0, ".pxh_probe_host")
+        asm.ldrb(_SCR0, 0, 0)
+        asm.cbnz32(_SCR0, ".pxh_done")
+        asm.label(".pxh_probe_host")
+        asm.adrp_add(0, py_home_os_c)
+        asm.movz(1, 0)
+        asm.adrp_ldr(_IP0, "imp_access")
+        asm.blr(_IP0)
+        asm.cbnz32(0, ".pxh_done")
+        asm.adrp_add(0, env_pyhome_c)
+        asm.adrp_add(1, py_home_c)
+        asm.movz(2, 0)
+        asm.adrp_ldr(_IP0, "imp_setenv")
+        asm.blr(_IP0)
+
+        asm.label(".pxh_done")
+        asm.add_imm(_SP, _SP, 1024)
         asm.movz(0, 0)
         self._call_pyapi("Py_InitializeEx")
 
@@ -3387,18 +3482,18 @@ class AArch64Backend:
 
         s_dl = _add_dynstr("libdl.so.2")
         s_libc = _add_dynstr("libc.so.6")
-        imp_syms = ["dlopen", "dlsym", "getenv", "readlink", "exit"]
+        imp_syms = ["dlopen", "dlsym", "getenv", "readlink", "exit", "setenv", "access"]
         sym_offs = [_add_dynstr(s) for s in imp_syms]
 
-        # 6 Elf64_Sym entries (NULL + 5 imports), 24 bytes each = 144 bytes
+        # 8 Elf64_Sym entries (NULL + 7 imports), 24 bytes each = 192 bytes
         dynsym = bytearray(b"\x00" * 24)
         for off in sym_offs:
             dynsym.extend(struct.pack("<IBBHQQ", off, (1 << 4) | 2, 0, 0, 0, 0))  # STB_GLOBAL=1, STT_FUNC=2
 
-        # Classic ELF hash: nbuckets=1, nchain=6, bucket=[1], chain=[0,2,3,4,5,0]
-        elf_hash = struct.pack("<8I", 1, 6, 1, 0, 2, 3, 4, 5) + struct.pack("<I", 0)
-        # Note: Elf64_Hash has (nbuckets, nchain) + buckets[nbuckets] + chains[nchain] = 2+1+6 = 9 u32s
-        assert len(elf_hash) == 36
+        # Classic ELF hash: nbuckets=1, nchain=8, bucket=[1], chain=[0,2,3,4,5,6,7,0]
+        elf_hash = struct.pack("<11I", 1, 8, 1, 0, 2, 3, 4, 5, 6, 7, 0)
+        # Note: Elf64_Hash has (nbuckets, nchain) + buckets[nbuckets] + chains[nchain] = 2+1+8 = 11 u32s
+        assert len(elf_hash) == 44
 
         ehdr_size = 64
         phnum = 5  # PHDR, INTERP, LOAD(RX), LOAD(RW), DYNAMIC
@@ -3435,8 +3530,8 @@ class AArch64Backend:
 
         text_bytes, ro_bytes, data_bytes, _ = asm.resolve(base_va + text_pad_base, ro_va, data_va, bss_va)
 
-        # Build .rela.dyn pointing into data segment imp_dlopen..imp_exit
-        imp_labels = ["imp_dlopen", "imp_dlsym", "imp_getenv", "imp_execpath", "imp_exit"]
+        # Build .rela.dyn pointing into data segment imp_dlopen..imp_access
+        imp_labels = ["imp_dlopen", "imp_dlsym", "imp_getenv", "imp_execpath", "imp_exit", "imp_setenv", "imp_access"]
         rela_bytes = bytearray()
         for idx, lbl in enumerate(imp_labels):
             _, loff = asm.labels[lbl]
@@ -3554,6 +3649,8 @@ class AArch64Backend:
             ("_getenv", "imp_getenv"),
             ("__NSGetExecutablePath", "imp_execpath"),
             ("_exit", "imp_exit"),
+            ("_setenv", "imp_setenv"),
+            ("_access", "imp_access"),
         ]
         bind_bc = bytearray()
         bind_bc.append(0x11)  # SET_DYLIB_ORDINAL_IMM(1 -> libSystem.B.dylib)

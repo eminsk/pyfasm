@@ -15,6 +15,7 @@ from __future__ import annotations
 from pathlib import Path
 import re
 import struct
+import sys
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from pyfasm import ir
@@ -427,7 +428,12 @@ def detect_python_lib_path(
     norm_target = normalize_backend_target(target or ("win64" if sys.platform == "win32" else ("macos" if sys.platform == "darwin" else "linux")))
     os_family = target_os_family(norm_target)
     if os_family == "win64":
-        return detect_python_dll_path(python_executable)
+        try:
+            return detect_python_dll_path(python_executable)
+        except FileNotFoundError:
+            if not allow_soname_fallback:
+                raise
+            return Path(f"python{sys.version_info.major}{sys.version_info.minor}.dll")
 
     info: Dict[str, Any] = {}
     if python_executable:
@@ -1371,10 +1377,12 @@ class FasmgPythonBackend:
                 out.append("    xor eax, 1")
                 out.append("    and eax, 1")
                 self._store_gpr(out, inst.dst, "rax")
-            elif inst.dst.ir_type == ir.IRType.FLOAT64 and inst.op == "-":
-                sign_lbl = self._f64(-0.0)
+            elif inst.dst.ir_type == ir.IRType.FLOAT64:
                 self._load_xmm(out, "xmm0", inst.operand)
-                out.append(f"    xorpd xmm0, [{sign_lbl}]")
+                if inst.op == "-":
+                    out.append("    mov rax, 0x8000000000000000")
+                    out.append("    movq xmm1, rax")
+                    out.append("    xorpd xmm0, xmm1")
                 self._store_xmm(out, inst.dst, "xmm0")
             else:
                 self._load_gpr(out, "rax", inst.operand)
@@ -5899,6 +5907,7 @@ class FasmgPythonBackend:
         emit_sys_exe_and_argv: List[str],
         rt_dir_label: str,
         rt_dir_is_wide: bool,
+        posix_pre_init: Sequence[str] = (),
     ) -> List[str]:
         """Shared runtime initialization, const caching, sys.path, meta_path, __main__, and teardown."""
         a0, a1, a2 = self._a(0), self._a(1), self._a(2)
@@ -5958,6 +5967,7 @@ class FasmgPythonBackend:
             "    call qword [pyapi_opt_pypy_init_threads]",
             "    jmp .boot_consts",
             ".boot_cpython:",
+            *posix_pre_init,
             f"    xor {a0_32}, {a0_32}",
             "    call qword [pyapi_Py_InitializeEx]",
             ".boot_consts:",
@@ -7091,6 +7101,96 @@ class FasmgPythonBackend:
         ]
         return dl_resolve, sys_argv
 
+    def _emit_posix_pythonhome_setup(
+        self,
+        py_lib: Path,
+        *,
+        getenv_slot: str,
+        setenv_slot: str,
+        access_slot: str,
+    ) -> List[str]:
+        """Configure PYTHONHOME from staged `_runtime/lib/pythonX.Y` (or host fallback) before `Py_InitializeEx`."""
+        m_ver = re.search(r"python(\d+)\.(\d+)", py_lib.name)
+        ver_tag = f"python{m_ver.group(1)}.{m_ver.group(2)}" if m_ver else f"python{sys.version_info.major}.{sys.version_info.minor}"
+        if py_lib.parent.name in ("lib", "lib64", "bin"):
+            py_home_path = py_lib.parent.parent
+        elif py_lib.parent.parent.name in ("lib", "lib64"):
+            py_home_path = py_lib.parent.parent.parent
+        else:
+            py_home_path = py_lib.parent
+        py_home_str = str(py_home_path).replace("\\", "/")
+        env_pyhome_c = self._cstr("PYTHONHOME")
+        os_rel_c = self._cstr(f"lib/{ver_tag}/os.py")
+        py_home_c = self._cstr(py_home_str)
+        py_home_os_c = self._cstr(f"{py_home_str.rstrip('/')}/lib/{ver_tag}/os.py")
+
+        return [
+            "    ; Probe staged <pyfasm_rt_dir_u8>lib/pythonX.Y/os.py before Py_InitializeEx",
+            "    lea r12, [pyfasm_rt_dir_u8]",
+            "    lea r13, [rbp - 2080]",
+            "    xor ecx, ecx",
+            ".pxh_cpy1:",
+            "    cmp ecx, 1900",
+            "    jge .pxh_try_host",
+            "    mov al, byte [r12 + rcx]",
+            "    test al, al",
+            "    jz .pxh_cat_os",
+            "    mov byte [r13 + rcx], al",
+            "    inc ecx",
+            "    jmp .pxh_cpy1",
+            ".pxh_cat_os:",
+            "    mov r14d, ecx",
+            f"    lea r12, [{os_rel_c}]",
+            "    xor edx, edx",
+            ".pxh_cpy2:",
+            "    mov al, byte [r12 + rdx]",
+            "    mov byte [r13 + rcx], al",
+            "    inc ecx",
+            "    inc edx",
+            "    test al, al",
+            "    jnz .pxh_cpy2",
+            "    mov rdi, r13",
+            "    xor esi, esi",
+            f"    call qword [{access_slot}]",
+            "    test eax, eax",
+            "    jnz .pxh_try_host",
+            "    mov ecx, r14d",
+            "    mov byte [r13 + rcx], 0",
+            ".pxh_strip_sl:",
+            "    cmp ecx, 1",
+            "    jle .pxh_set_rt",
+            "    mov al, byte [r13 + rcx - 1]",
+            "    cmp al, 0x2F",
+            "    jne .pxh_set_rt",
+            "    dec ecx",
+            "    mov byte [r13 + rcx], 0",
+            "    jmp .pxh_strip_sl",
+            ".pxh_set_rt:",
+            f"    lea rdi, [{env_pyhome_c}]",
+            "    mov rsi, r13",
+            "    mov edx, 1",
+            f"    call qword [{setenv_slot}]",
+            "    jmp .pxh_done",
+            ".pxh_try_host:",
+            f"    lea rdi, [{env_pyhome_c}]",
+            f"    call qword [{getenv_slot}]",
+            "    test rax, rax",
+            "    jz .pxh_probe_host",
+            "    cmp byte [rax], 0",
+            "    jne .pxh_done",
+            ".pxh_probe_host:",
+            f"    lea rdi, [{py_home_os_c}]",
+            "    xor esi, esi",
+            f"    call qword [{access_slot}]",
+            "    test eax, eax",
+            "    jnz .pxh_done",
+            f"    lea rdi, [{env_pyhome_c}]",
+            f"    lea rsi, [{py_home_c}]",
+            "    xor edx, edx",
+            f"    call qword [{setenv_slot}]",
+            ".pxh_done:",
+        ]
+
     def generate_elf64_exe(
         self,
         mod: ir.IRModule,
@@ -7140,8 +7240,15 @@ class FasmgPythonBackend:
             env_dll_c=env_dll_c,
             rt_prefix_c=rt_prefix_c,
         )
+        posix_pre = self._emit_posix_pythonhome_setup(
+            py_lib, getenv_slot="imp_getenv", setenv_slot="imp_setenv", access_slot="imp_access"
+        )
         boot_lines = self._emit_python_boot_and_run(
-            info, emit_sys_exe_and_argv=sys_argv, rt_dir_label="pyfasm_rt_dir_u8", rt_dir_is_wide=False
+            info,
+            emit_sys_exe_and_argv=sys_argv,
+            rt_dir_label="pyfasm_rt_dir_u8",
+            rt_dir_is_wide=False,
+            posix_pre_init=posix_pre,
         )
         ro_lines, rw_lines = self._emit_program_tables_and_bss(info)
 
@@ -7221,6 +7328,8 @@ class FasmgPythonBackend:
             "elf_str_readlink db 'readlink', 0",
             "elf_str_getenv db 'getenv', 0",
             "elf_str_exit db 'exit', 0",
+            "elf_str_setenv db 'setenv', 0",
+            "elf_str_access db 'access', 0",
             "ELF_DYNSTR_SIZE = $ - elf_dynstr",
             "",
             "align 8",
@@ -7246,12 +7355,20 @@ class FasmgPythonBackend:
             "    db 0x12, 0",
             "    dw 0",
             "    dq 0, 0",
+            "    dd elf_str_setenv - elf_dynstr",
+            "    db 0x12, 0",
+            "    dw 0",
+            "    dq 0, 0",
+            "    dd elf_str_access - elf_dynstr",
+            "    db 0x12, 0",
+            "    dw 0",
+            "    dq 0, 0",
             "",
             "align 8",
             "elf_hash:",
-            "    dd 1, 6",
+            "    dd 1, 8",
             "    dd 1",
-            "    dd 0, 2, 3, 4, 5, 0",
+            "    dd 0, 2, 3, 4, 5, 6, 7, 0",
             "",
             "align 8",
             "elf_rela:",
@@ -7260,6 +7377,8 @@ class FasmgPythonBackend:
             "    dq imp_readlink, (3 shl 32) or 6, 0",
             "    dq imp_getenv,   (4 shl 32) or 6, 0",
             "    dq imp_exit,     (5 shl 32) or 6, 0",
+            "    dq imp_setenv,   (6 shl 32) or 6, 0",
+            "    dq imp_access,   (7 shl 32) or 6, 0",
             "ELF_RELA_SIZE = $ - elf_rela",
             "",
             "segment dynamic readable writeable",
@@ -7282,6 +7401,8 @@ class FasmgPythonBackend:
             "imp_readlink dq 0",
             "imp_getenv dq 0",
             "imp_exit dq 0",
+            "imp_setenv dq 0",
+            "imp_access dq 0",
             *rw_lines,
             "",
             "segment gnustack readable writeable",
@@ -7336,8 +7457,15 @@ class FasmgPythonBackend:
             env_dll_c=env_dll_c,
             rt_prefix_c=rt_prefix_c,
         )
+        posix_pre = self._emit_posix_pythonhome_setup(
+            py_lib, getenv_slot="getenv.ptr", setenv_slot="setenv.ptr", access_slot="access.ptr"
+        )
         boot_lines = self._emit_python_boot_and_run(
-            info, emit_sys_exe_and_argv=sys_argv, rt_dir_label="pyfasm_rt_dir_u8", rt_dir_is_wide=False
+            info,
+            emit_sys_exe_and_argv=sys_argv,
+            rt_dir_label="pyfasm_rt_dir_u8",
+            rt_dir_is_wide=False,
+            posix_pre_init=posix_pre,
         )
         ro_lines, rw_lines = self._emit_program_tables_and_bss(info)
 
@@ -7357,6 +7485,8 @@ class FasmgPythonBackend:
             "import dlopen, '_dlopen', \\",
             "       dlsym, '_dlsym', \\",
             "       getenv, '_getenv', \\",
+            "       setenv, '_setenv', \\",
+            "       access, '_access', \\",
             "       ns_exec_path, '__NSGetExecutablePath', \\",
             "       realpath, '_realpath', \\",
             "       exit, '_exit'",
